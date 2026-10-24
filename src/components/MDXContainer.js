@@ -91,6 +91,22 @@ const defaultComponents = {
         </a>
       </span>
     ),
+  // Replaces animated GIFs. Behavior attributes (autoPlay, loop, muted,
+  // playsInline) are authored in the MDX; this only adds <img>-like layout.
+  // `width` is a CSS length here because <video width> only accepts pixels.
+  video: ({ width, ...props }) => (
+    <video
+      {...props}
+      style={{
+        display: 'block',
+        margin: '1em auto',
+        maxWidth: '100%',
+        height: 'auto',
+        borderRadius: '0.25rem',
+        width,
+      }}
+    />
+  ),
   DocTile: (props) => (
     <DocTile
       css={css`
