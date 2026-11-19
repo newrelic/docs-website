@@ -228,10 +228,12 @@ const deserializeHtmlToMdx = (locale) => {
       // the current translation in place and report this one as errored
       compileMDX(mdx);
 
+      // append the extension: setting `extname` would replace the last
+      // dotted part of names like node-browser-runtime-3.0.264, so every
+      // version was written to node-browser-runtime-3.0.mdx
       const temp = vfile({
         contents: mdx,
-        path: localePath,
-        extname: '.mdx',
+        path: `${localePath}.mdx`,
       });
 
       createDirectories([temp]);
