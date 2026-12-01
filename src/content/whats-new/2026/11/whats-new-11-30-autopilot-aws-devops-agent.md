@@ -5,13 +5,16 @@ releaseDate: '2026-11-30'
 learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/autopilot/connect-to-aws-devops-agent/'
 ---
 
-Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident at the same time. Autopilot covers the application layer — error rates, latency, traces, deployments — while the AWS DevOps Agent covers AWS infrastructure: IAM policy chains, Aurora and RDS configuration, CloudTrail activity, VPC subnet exhaustion, and more. When the AWS DevOps Agent finishes, Autopilot merges both sets of findings into one answer in the Ask AI panel.
+Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident simultaneously. Autopilot covers the application layer (error rates, latency, traces, and deployments), while the AWS DevOps Agent covers AWS infrastructure, including IAM policy chains, Aurora and RDS configuration, CloudTrail activity, and VPC subnet exhaustion. When the AWS DevOps Agent completes its investigation, Autopilot merges both sets of findings into a single response in the **Ask AI** panel.
 
 ## Key Capabilities
 
 * **Parallel investigation:** When an alert fires, Autopilot starts its own application-layer analysis and simultaneously calls the AWS DevOps Agent if it detects an AWS infrastructure signal or its confidence in the root cause falls below a threshold.
 * **Merged findings with attribution:** Each finding is labeled by source — New Relic Findings or AWS DevOps Agent Findings — so you know where every conclusion came from.
-* **Three outcome types:** Autopilot resolves the merge into one of three states: Corroborated (both agents agree), Conflicting (agents disagree — both positions shown, no winner picked), or Connected (agents found different parts of the same causal chain, e.g., Autopilot found a deployment; the AWS DevOps Agent found it exhausted memory, causing pod evictions, causing the error spike).
+* **Three outcome types:** Autopilot resolves the merge into one of three states:
+  * **Corroborated:** Both agents agree on the findings.
+  * **Conflicting:** The agents disagree; both positions appear without selecting a winner.
+  * **Connected:** Each agent identifies a different part of the same causal chain. For example, Autopilot identifies a deployment while the AWS DevOps Agent determines that the deployment exhausted memory, leading to pod evictions and an error spike.
 * **Thread continuity:** Follow-up questions in the same Ask AI thread reach the same in-progress AWS DevOps Agent task. No need to restart the investigation.
 * **No auto-remediation:** Autopilot surfaces the AWS DevOps Agent's recommendations for you to review. It never executes them automatically.
 
