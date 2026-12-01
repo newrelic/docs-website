@@ -10,7 +10,7 @@ Autopilot now connects to the AWS DevOps Agent so both agents investigate an inc
 ## Key Capabilities
 
 * **Parallel investigation:** When an alert fires, Autopilot starts its own application-layer analysis and simultaneously calls the AWS DevOps Agent if it detects an AWS infrastructure signal or its confidence in the root cause falls below a threshold.
-* **Merged findings with attribution:** Each finding is labeled by source — New Relic Findings or AWS DevOps Agent Findings — so you know where every conclusion came from.
+* **Merged findings with attribution:** Each finding is labeled by source (**New Relic Findings** or **AWS DevOps Agent Findings**) to identify the origin of every conclusion.
 * **Three outcome types:** Autopilot resolves the merge into one of three states:
   * **Corroborated:** Both agents agree on the findings.
   * **Conflicting:** The agents disagree; both positions appear without selecting a winner.
