@@ -1,7 +1,7 @@
 ---
 title: 'Autopilot connects to the AWS DevOps Agent'
 summary: 'Autopilot now runs a parallel investigation with the AWS DevOps Agent. Both agents work at the same time — Autopilot covers the application layer, the AWS DevOps Agent covers AWS infrastructure — and merge findings into one answer in Ask AI.'
-releaseDate: '2026-11-30'
+releaseDate: '2026-12-01'
 learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/autopilot/connect-to-aws-devops-agent/'
 ---
 
