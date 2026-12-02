@@ -94,11 +94,14 @@ const defaultComponents = {
   // Replaces animated GIFs. Behavior attributes (autoPlay, loop, playsInline)
   // are authored in the MDX; this only adds <img>-like layout. The clips have
   // no audio, so `muted` is fixed here and no caption track is needed.
+  // `controls` lets readers pause the loop (WCAG 2.2.2) and start it where
+  // autoplay is blocked, such as iOS Low Power Mode.
   // `width` is a CSS length here because <video width> only accepts pixels.
   video: ({ width, ...props }) => (
     <video
       {...props}
       muted
+      controls
       style={{
         display: 'block',
         margin: '1em auto',
