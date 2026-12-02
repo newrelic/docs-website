@@ -91,12 +91,14 @@ const defaultComponents = {
         </a>
       </span>
     ),
-  // Replaces animated GIFs. Behavior attributes (autoPlay, loop, muted,
-  // playsInline) are authored in the MDX; this only adds <img>-like layout.
+  // Replaces animated GIFs. Behavior attributes (autoPlay, loop, playsInline)
+  // are authored in the MDX; this only adds <img>-like layout. The clips have
+  // no audio, so `muted` is fixed here and no caption track is needed.
   // `width` is a CSS length here because <video width> only accepts pixels.
   video: ({ width, ...props }) => (
     <video
       {...props}
+      muted
       style={{
         display: 'block',
         margin: '1em auto',
