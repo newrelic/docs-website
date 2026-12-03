@@ -1,11 +1,11 @@
 ---
-title: 'New Relic Observability for SAP® – Cloud Edition is now generally available'
+title: 'New Relic Observability for SAP – Cloud Edition is now generally available'
 summary: 'Get end-to-end visibility across your hybrid SAP, non-SAP, and cloud environments—without adding monitoring overhead to your SAP systems.'
 releaseDate: '2026-12-03'
 learnMoreLink: 'https://docs.newrelic.com/docs/sap-solutions/cloud-edition/intro/'
 ---
 
-New Relic Observability for SAP® – Cloud Edition is now generally available in the New Relic Intelligent Observability Platform. It runs natively on SAP Business Technology Platform (BTP) and collects telemetry through standard APIs, including the SAP Cloud ALM OpenTelemetry APIs, with no agents or add-ons on your SAP systems.
+New Relic Observability for SAP – Cloud Edition is now generally available in the New Relic Intelligent Observability Platform. It runs natively on SAP Business Technology Platform (BTP) and collects telemetry through standard APIs, including the SAP Cloud ALM OpenTelemetry APIs, with no agents or add-ons on your SAP systems.
 
 ## Key highlights
 
