@@ -11,18 +11,18 @@ The New Relic eBPF agent 1.8.1 brings WebSocket monitoring for real-time applica
 
 Real-time applications such as chat, trading feeds, multiplayer games, and notifications run on long-lived WebSocket connections. HTTP request and response metrics can't see inside those connections. The eBPF agent now monitors WebSocket traffic with no code changes, SDKs, or client instrumentation:
 
-- **Connection lifecycle:** opens, closes, active connections, connection duration, and close codes.
-- **Message and frame traffic:** messages and frames sent and received, bytes sent and received, average message and frame size, and a breakdown by frame type.
-- **Connection health:** ping round-trip time and pong turnaround time.
-- **Fragmentation:** how many frames make up each message.
+- **Connection lifecycle:** Opens, closes, active connections, connection duration, and close codes.
+- **Message and frame traffic:** Messages and frames sent and received, bytes sent and received, average message and frame size, and a breakdown by frame type.
+- **Connection health:** Ping round-trip time and pong turnaround time.
+- **Fragmentation:** How many frames make up each message.
 
 
 ## Discover and monitor every service automatically
 
 The eBPF agent finds the services running in your operating environments by observing their network traffic, then monitors them, with no per-service setup. For each service, it identifies:
 
-- **What it is:** service name, protocol (such as HTTP, HTTP/2, MySQL, PostgreSQL, Redis, Kafka, AMQP, MongoDB, and Thrift), and whether the service acts as a client or a server.
-- **Where it runs:** host, container, and Kubernetes details.
+- **What it is:** Service name, protocol (such as HTTP, HTTP/2, MySQL, PostgreSQL, Redis, Kafka, AMQP, MongoDB, and Thrift), and whether the service acts as a client or a server.
+- **Where it runs:** Host, container, and Kubernetes details.
 
 To see the services the eBPF agent has discovered and is monitoring, go to **All Capabilities > eBPF Observability** in New Relic.
 
