@@ -661,6 +661,11 @@ export default {
     serialize: (state, node) =>
       serializeComponent(state, node, { textAttributes: ['alt'] }),
   },
+  video: {
+    deserialize: deserializeComponent,
+    serialize: (state, node) =>
+      serializeComponent(state, node, { textAttributes: ['aria-label'] }),
+  },
   a: {
     deserialize: deserializeComponent,
     serialize: serializeComponent,

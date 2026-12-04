@@ -287,6 +287,16 @@ test('deserialize iframes', async () => {
   expect(mdx).toEqual(input);
 });
 
+test('deserializes video elements', async () => {
+  const input = `<video title="Path details panel" aria-label="Session details panel" src="/images/path-details-panel.mp4" width="70%" autoPlay loop muted playsInline />`;
+
+  const html = await serializeMDX(input);
+  expect(html).toContain('data-prop="aria-label">Session details panel<');
+
+  const mdx = await deserializeHTML(html);
+  expect(mdx).toEqual(input);
+});
+
 test('deserializes InlineSignup component', async () => {
   const input = '<InlineSignup />';
 
