@@ -862,6 +862,26 @@ test('renders a raw JSX <img> as a real markdown image, not an empty gap', () =>
   expect(markdown).toContain('![An image displaying the dashboard](https://docs.newrelic.com/images/dashboard.webp');
 });
 
+test('renders a raw JSX <video> (replaces animated GIFs) as a markdown image link', () => {
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'mdxBlockElement',
+        name: 'video',
+        attributes: [
+          { type: 'mdxAttribute', name: 'src', value: '/images/demo.mp4' },
+          { type: 'mdxAttribute', name: 'aria-label', value: 'A demo of the workflow' },
+          { type: 'mdxAttribute', name: 'title', value: 'demo' },
+        ],
+        children: [],
+      },
+    ],
+  });
+
+  expect(markdown).toContain('![A demo of the workflow](https://docs.newrelic.com/images/demo.mp4');
+});
+
 test('renders a TechTile with no `to` as plain text, not a broken empty link', () => {
   // `to` is optional on the real component (no `.isRequired`) - 0 real
   // pages currently omit it, but wrapping empty string in a link
