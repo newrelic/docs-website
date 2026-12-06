@@ -1,0 +1,144 @@
+---
+title: Advanced configuration for NGINX Plus monitoring
+metaDescription: 'Enable additional NGINX Plus metrics and forward NGINX access and error logs to New Relic with OpenTelemetry.'
+tags:
+  - Integrations
+  - OpenTelemetry
+  - NGINX Plus
+freshnessValidatedDate: never
+---
+
+This page covers optional configuration beyond the minimum setup. Complete the install for the [NRDOT collector](/docs/opentelemetry/integrations/nginx-plus/install-nrdot) or [OpenTelemetry Collector Contrib](/docs/opentelemetry/integrations/nginx-plus/install-otelcol-contrib) first.
+
+The commands on this page differ by collector:
+
+| | NRDOT collector | OpenTelemetry Collector Contrib |
+|---|---|---|
+| Configuration file | `/etc/nrdot-collector/nginx-plus-config.yaml` | `/etc/otelcol-contrib/config.yaml` |
+| Service name | `nrdot-collector` | `otelcol-contrib` |
+| Collector user | `nrdot-collector` | `otelcol-contrib` |
+
+## Enable additional metrics [#additional-metrics]
+
+By default, the configuration collects only connections, HTTP requests, and SSL metrics. To enable more categories, such as HTTP server zones, location zones, or cache, move the category's metric prefix from `exclude` to `include` in the `filter/nginx_metrics` processor. See the [metrics reference](/docs/opentelemetry/integrations/nginx-plus/metrics-reference#metrics) for the metrics in each category.
+
+1. Find the prefix in the `exclude` list. This example uses HTTP server zones:
+
+   ```yaml
+   filter/nginx_metrics:
+     metrics:
+       include:
+         # existing include metrics
+       exclude:
+         match_type: regexp
+         metric_names:
+           - "nginxplus_server_.*"
+   ```
+
+2. Move the prefix to the `include` list:
+
+   ```yaml
+   filter/nginx_metrics:
+     metrics:
+       include:
+         match_type: regexp
+         metric_names:
+           - "nginxplus_connections_.*"
+           - "nginxplus_http_requests_.*"
+           - "nginxplus_ssl_.*"
+           - "nginxplus_server_.*"  # Added to enable server zone metrics
+       exclude:
+         match_type: regexp
+         metric_names:
+           # "nginxplus_server_.*" removed from this list
+           - "nginxplus_location_zone_.*"
+           - "nginxplus_cache_.*"
+           # ... rest of exclude list
+   ```
+
+3. Restart the collector. Replace `COLLECTOR_SERVICE` with your service name from the table above:
+
+   ```bash
+   sudo systemctl restart COLLECTOR_SERVICE
+   ```
+
+## Forward NGINX logs [#logs]
+
+Add access and error logs to the data you send to New Relic.
+
+1. Configure NGINX Plus to use a structured log format. See the [NGINX logging documentation](https://docs.nginx.com/nginx/admin-guide/monitoring/logging/) for guidance on configuring access and error logs.
+
+2. Note the full paths to your NGINX access and error log files. The defaults are usually `/var/log/nginx/access.log` and `/var/log/nginx/error.log`.
+
+3. Add a `filelog` receiver, log transform processors, and log pipelines to your collector configuration file:
+
+   ```yaml
+   receivers:
+     prometheus:
+       # existing Prometheus receiver configuration
+     filelog/nginx_access_logs:
+       include:
+         - /var/log/nginx/access.log
+     filelog/nginx_error_logs:
+       include:
+         - /var/log/nginx/error.log
+
+   processors:
+     batch:
+       # existing settings
+     filter/nginx_metrics:
+       # existing settings
+     resourcedetection:
+       # existing settings
+     resource/nginx:
+       # existing settings
+     transform/nginx_metrics:
+       # existing settings
+     transform/nginx_access_logs:
+       log_statements:
+         - context: resource
+           statements:
+             - set(attributes["nginx.display.name"], Concat(["server", attributes["nginx.deployment.name"]], ":"))
+             - set(attributes["logtype"], "nginx")
+     transform/nginx_error_logs:
+       log_statements:
+         - context: resource
+           statements:
+             - set(attributes["nginx.display.name"], Concat(["server", attributes["nginx.deployment.name"]], ":"))
+             - set(attributes["logtype"], "nginx-error")
+
+   exporters:
+     # existing exporter setup
+
+   service:
+     pipelines:
+       # Your existing metrics pipeline...
+
+       # Add log pipelines
+       logs/nginx-access:
+         receivers: [filelog/nginx_access_logs]
+         processors: [batch, resource/nginx, transform/nginx_access_logs]
+         exporters: [otlp_http]
+       logs/nginx-error:
+         receivers: [filelog/nginx_error_logs]
+         processors: [batch, resource/nginx, transform/nginx_error_logs]
+         exporters: [otlp_http]
+   ```
+
+4. Give the collector user read access to the log files. Replace `COLLECTOR_USER` with your collector user from the table above:
+
+   ```bash
+   sudo usermod -a -G adm COLLECTOR_USER
+   sudo chmod 644 /var/log/nginx/access.log
+   sudo chmod 644 /var/log/nginx/error.log
+   ```
+
+5. Restart the collector. Replace `COLLECTOR_SERVICE` with your service name:
+
+   ```bash
+   sudo systemctl restart COLLECTOR_SERVICE
+   ```
+
+   *If logs don't appear, check the collector logs with `sudo journalctl -u COLLECTOR_SERVICE -n 50` for `permission denied` errors on the log files.*
+
+New Relic applies its built-in [NGINX parsing rules](/docs/logs/ui-data/built-log-parsing-rules/#nginx) to logs that carry the `logtype` attribute set in this configuration.

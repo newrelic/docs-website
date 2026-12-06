@@ -1,0 +1,233 @@
+---
+title: Install and configure the NRDOT collector to monitor NGINX Plus
+metaDescription: 'Install and configure the NRDOT collector to send NGINX Plus metrics to New Relic.'
+tags:
+  - Integrations
+  - OpenTelemetry
+  - NGINX Plus
+  - NRDOT
+freshnessValidatedDate: never
+
+contentType: onboarding-install
+audience: [human, ai]
+surface: [cli]
+integration: nginx-plus
+flow:
+  prev: /docs/opentelemetry/integrations/nginx-plus/introduction
+  next: null
+---
+
+This page installs the NRDOT collector on a Linux host, configures it to scrape NGINX Plus metrics, and verifies that data reaches New Relic. This page assumes you want to monitor NGINX Plus only. Log forwarding and additional metrics are covered in [Advanced configuration](/docs/opentelemetry/integrations/nginx-plus/advanced-configuration).
+
+## Compatibility and requirements [#requirements]
+
+### Supported
+- NGINX Plus [R13](https://docs.nginx.com/nginx/releases/#r13) or higher
+- A Linux host running the collector
+
+### Not supported
+- Open source NGINX. Use [Monitor self-hosted NGINX with OpenTelemetry](/docs/opentelemetry/integrations/nginx/nginx-otel-host/) instead.
+
+### You need
+- A valid New Relic [license key](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key)
+- NGINX Plus with the [HTTP API](https://nginx.org/en/docs/http/ngx_http_api_module.html) module enabled
+- The [NGINX Prometheus exporter](https://github.com/nginx/nginx-prometheus-exporter) installed and running alongside NGINX Plus, to expose HTTP API metrics in Prometheus format
+- Network access from the Linux host to the NGINX Plus HTTP API endpoint and to a [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol)
+
+<Steps>
+<Step>
+
+## Install the NRDOT collector [#install]
+
+<Callout variant="tip">
+If you already have the NRDOT collector installed, skip this step and continue to [Configure the collector](#configure).
+</Callout>
+
+1. Follow the [NRDOT collector installation instructions](https://github.com/newrelic/nrdot-collector-releases/blob/main/distributions/README.md#deb-installation) and set the distribution variable before you run the installer: [#install-step-1]
+
+   ```bash
+   export collector_distro="nrdot-collector"
+   ```
+
+   The installer stores your license key in `/etc/nrdot-collector/nrdot-collector.conf`.
+
+   *If the installer can't reach New Relic, confirm the host has network access to a [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol).*
+
+</Step>
+<Step>
+
+## Configure the collector [#configure]
+
+1. Create `/etc/nrdot-collector/nginx-plus-config.yaml` with the following content. This standalone file replaces the default configuration and collects NGINX Plus metrics only. [#install-step-2]
+
+   ```yaml
+   receivers:
+     prometheus:
+       config:
+         scrape_configs:
+           - job_name: 'nginx-plus'
+             scrape_interval: 30s
+             static_configs:
+               - targets: ['<YOUR_PROMETHEUS_EXPORTER_ENDPOINT>']
+   processors:
+     batch:
+       send_batch_size: 1024
+       timeout: 30s
+     filter/nginx_metrics:
+       metrics:
+         include:
+           match_type: regexp
+           metric_names:
+             - "nginxplus_connections_.*"
+             - "nginxplus_http_requests_.*"
+             - "nginxplus_ssl_.*"
+         exclude:
+           match_type: regexp
+           metric_names:
+             - "nginxplus_server_.*"
+             - "nginxplus_location_zone_.*"
+             - "nginxplus_cache_.*"
+             - "nginxplus_stream_server_.*"
+             - "nginxplus_upstream_.*"
+             - "nginxplus_stream_upstream_.*"
+             - "nginxplus_stream_zone_sync_zone_.*"
+             - "nginxplus_resolver_.*"
+             - "nginxplus_limit_request_.*"
+             - "nginxplus_limit_connection_.*"
+             - "nginxplus_stream_limit_connection_.*"
+             - "nginxplus_worker_.*"
+     resource/nginx:
+       attributes:
+         - key: nginx.server.endpoint
+           value: "<YOUR_API_STATUS_ENDPOINT>"
+           action: insert
+         - key: nginx.deployment.name
+           value: "<DEPLOYMENT_NAME>"
+           action: insert
+     resourcedetection:
+       detectors: [system]
+       system:
+         resource_attributes:
+           host.name:
+             enabled: true
+           host.id:
+             enabled: true
+     transform/nginx:
+       metric_statements:
+         - context: resource
+           statements:
+             - set(attributes["nginx.display.name"], Concat(["server", attributes["nginx.deployment.name"]], ":"))
+         - context: resource
+           statements:
+             - delete_key(attributes, "service.name")
+     transform/metadata_nullify:
+       metric_statements:
+         - context: metric
+           statements:
+             - set(description, "")
+             - set(unit, "")
+   exporters:
+     otlp_http:
+       endpoint: ${env:YOUR_NEWRELIC_OTLP_ENDPOINT}
+       headers:
+         api-key: ${env:YOUR_NEW_RELIC_LICENSE_KEY}
+   service:
+     pipelines:
+       metrics/nginx:
+         receivers: [prometheus]
+         processors: [batch, filter/nginx_metrics, resourcedetection, resource/nginx, transform/nginx, transform/metadata_nullify]
+         exporters: [otlp_http]
+   ```
+
+   | Parameter | Description |
+   |---|---|
+   | `<YOUR_PROMETHEUS_EXPORTER_ENDPOINT>` | Prometheus exporter endpoint, for example `127.0.0.1:9113` |
+   | `<YOUR_API_STATUS_ENDPOINT>` | API status endpoint of the NGINX Plus server, for example `http://127.0.0.1/api/9` |
+   | `<DEPLOYMENT_NAME>` | Unique deployment name for this NGINX Plus server, for example `production-web-01` |
+   | `scrape_interval` | How often the collector scrapes metrics. Default: `30s` |
+   | `send_batch_size` | Number of metrics to batch before sending. Default: `1024` |
+   | `timeout` | Time to wait before sending a partial batch. Default: `30s` |
+
+   <Callout variant="important" title="Need host metrics or system logs too?">
+   This configuration monitors NGINX Plus only. To also collect host metrics (CPU, memory, disk) or system logs, start from the NRDOT collector [default configuration](https://github.com/newrelic/nrdot-collector-releases/blob/main/distributions/nrdot-collector/config.yaml), which includes the `hostmetrics` and `filelog` receivers, and add the `prometheus` receiver to it.
+   </Callout>
+
+2. Point the collector at your new configuration file and set your region's OTLP endpoint. Replace `YOUR_NEWRELIC_OTLP_ENDPOINT` with the endpoint for your region from [Configure endpoint, port, and protocol](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol). [#install-step-3]
+
+   ```bash
+   export collector_distro="nrdot-collector"
+   export otlp_endpoint="YOUR_NEWRELIC_OTLP_ENDPOINT"
+
+   # Point the collector at nginx-plus-config.yaml
+   sudo sed -i 's|OTELCOL_OPTIONS="--config=/etc/nrdot-collector/config.yaml"|OTELCOL_OPTIONS="--config=/etc/nrdot-collector/nginx-plus-config.yaml"|' /etc/${collector_distro}/${collector_distro}.conf
+
+   # Add the OTLP endpoint
+   echo "OTEL_EXPORTER_OTLP_ENDPOINT=${otlp_endpoint}" | sudo tee -a /etc/${collector_distro}/${collector_distro}.conf > /dev/null
+   ```
+
+   *If the `sed` command changes nothing, open `/etc/nrdot-collector/nrdot-collector.conf` and confirm `OTELCOL_OPTIONS` points to `/etc/nrdot-collector/nginx-plus-config.yaml`.*
+
+</Step>
+<Step>
+
+## Restart the collector [#start]
+
+1. Reload systemd and restart the collector: [#install-step-4]
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl restart nrdot-collector.service
+   ```
+
+2. Check that the service is running: [#install-step-5]
+
+   ```bash
+   sudo systemctl status nrdot-collector.service
+   ```
+
+   The output should show `Active: active (running)` with no recent errors.
+
+   *If the service isn't running, check the startup logs with `sudo journalctl -u nrdot-collector.service -n 20`. A YAML error in `nginx-plus-config.yaml` is the most common cause.*
+
+</Step>
+<Step>
+
+## Verify your install [#verify]
+
+Within 5 minutes of restarting the collector, confirm data reaches New Relic.
+
+1. Send a few requests to NGINX Plus so there is traffic to measure:
+
+   ```bash
+   curl http://localhost
+   ```
+
+2. Run this NRQL query in the New Relic query builder and confirm it returns at least 1 row. Replace `YOUR_DEPLOYMENT_NAME` with the `<DEPLOYMENT_NAME>` value from your configuration:
+
+   ```sql
+   FROM Metric SELECT latest(nginxplus_connections_active) WHERE `nginx.deployment.name` = 'YOUR_DEPLOYMENT_NAME' SINCE 10 minutes ago
+   ```
+
+3. Go to <DNT>**[one.newrelic.com](https://one.newrelic.com) > Integrations & Agents > Dashboards**</DNT>, open the **NGINX (OpenTelemetry Collector)** dashboard, and select your account. Your NGINX Plus data should appear.
+
+If you don't see data within 5 minutes, check the collector logs with `sudo journalctl -u nrdot-collector.service -n 50` and confirm the exporter endpoint and OTLP endpoint in your configuration are reachable from the host.
+
+</Step>
+</Steps>
+
+## Related articles [#related-articles]
+
+<DocTiles>
+  <DocTile title="Advanced configuration" path="/docs/opentelemetry/integrations/nginx-plus/advanced-configuration">
+    Enable server zone, location zone, and cache metrics, and forward NGINX logs.
+  </DocTile>
+  <DocTile title="NGINX Plus metrics reference" path="/docs/opentelemetry/integrations/nginx-plus/metrics-reference">
+    See every metric and attribute the integration collects.
+  </DocTile>
+  <DocTile title="Find and query your NGINX data" path="/docs/opentelemetry/integrations/nginx/find-and-query-your-data">
+    Build queries and dashboards from your NGINX metrics.
+  </DocTile>
+  <DocTile title="NRQL alert conditions" path="/docs/alerts/create-alert/create-alert-condition/create-nrql-alert-conditions/">
+    Set up alerts on your NGINX Plus metrics.
+  </DocTile>
+</DocTiles>
