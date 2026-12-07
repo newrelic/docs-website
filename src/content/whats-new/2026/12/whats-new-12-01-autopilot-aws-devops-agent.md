@@ -1,11 +1,11 @@
 ---
 title: 'Autopilot connects to the AWS DevOps Agent'
-summary: 'Autopilot now runs a parallel investigation with the AWS DevOps Agent. Both agents work at the same time — Autopilot covers the application layer, the AWS DevOps Agent covers AWS infrastructure — and merge findings into one answer in Ask AI.'
+summary: 'Autopilot now runs a parallel investigation with the AWS DevOps Agent. Both agents work at the same time — Autopilot covers the application layer, the AWS DevOps Agent covers AWS infrastructure — and merge findings into one answer in Autopilot.'
 releaseDate: '2026-12-01'
 learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/autopilot/connect-to-aws-devops-agent/'
 ---
 
-Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident simultaneously. Autopilot covers the application layer (error rates, latency, traces, and deployments), while the AWS DevOps Agent covers AWS infrastructure, including IAM policy chains, Aurora and RDS configuration, CloudTrail activity, and VPC subnet exhaustion. When the AWS DevOps Agent completes its investigation, Autopilot merges both sets of findings into a single response in the **Ask AI** panel.
+Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident simultaneously. Autopilot covers the application layer (error rates, latency, traces, and deployments), while the AWS DevOps Agent covers AWS infrastructure, including IAM policy chains, Aurora and RDS configuration, CloudTrail activity, and VPC subnet exhaustion. When the AWS DevOps Agent completes its investigation, Autopilot merges both sets of findings into a single response in the **Autopilot** panel.
 
 ## Key Capabilities
 
@@ -15,7 +15,7 @@ Autopilot now connects to the AWS DevOps Agent so both agents investigate an inc
   * **Corroborated:** Both agents agree on the findings.
   * **Conflicting:** The agents disagree; both positions appear without selecting a winner.
   * **Connected:** Each agent identifies a different part of the same causal chain. For example, Autopilot identifies a deployment while the AWS DevOps Agent determines that the deployment exhausted memory, leading to pod evictions and an error spike.
-* **Thread continuity:** Follow-up questions in the same Ask AI thread reach the same in-progress AWS DevOps Agent task. No need to restart the investigation.
+* **Thread continuity:** Follow-up questions in the same Autopilot thread reach the same in-progress AWS DevOps Agent task. No need to restart the investigation.
 * **No auto-remediation:** Autopilot surfaces the AWS DevOps Agent's recommendations for you to review. It never executes them automatically.
 
 ## Prerequisites
@@ -35,7 +35,7 @@ In New Relic:
 
 ## Getting Started
 
-* In New Relic, click Ask AI, click ..., then click Configure.
+* In New Relic, click Autopilot, click ..., then click Configure.
 * Enable Agent connectors and join the preview for your account.
 * Under AWS DevOps Agent, enter your bearer token, AWS region, and agent space ID.
 * Click Test and save. New Relic confirms it can reach your agent space. The connection is live for all Autopilot runs in that account.
