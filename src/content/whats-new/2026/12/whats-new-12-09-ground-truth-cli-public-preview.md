@@ -7,7 +7,7 @@ learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/ground-truth-cli/overv
 
 During an incident, switching between your terminal and a browser costs time and context. The New Relic Ground Truth CLI brings Ground Truth's operational context and New Relic's built-in Autopilot AI agent directly into your terminal. You can query telemetry, run investigations, and get AI-assisted root-cause analysis based on your New Relic data without leaving your command line.
 
-The Ground Truth CLI is now available in Public Preview. Any organization that meets the [requirements](#requirements) can opt in, with no invitation needed. [CONFIRM: opt-in path in the preview list]
+The Ground Truth CLI is now available in Public Preview. Any organization that meets the [requirements](https://docs.newrelic.com/docs/agentic-ai/ground-truth-cli/install/#prerequisites) can opt in, with no invitation needed. [CONFIRM: opt-in path in the preview list]
 
 ## What you can do with the Ground Truth CLI
 
@@ -17,8 +17,7 @@ With the Ground Truth CLI, you can:
 - **Investigate a problem:** Run `groundtruth investigate` to gather golden signals, related services, recent changes, open incidents, and log signals. Ground Truth then explains them, with the data behind each conclusion.
 - **Check the numbers yourself:** Run read-only NRQL queries and entity searches directly, without involving the AI.
 - **Save, compare, and share investigations:** Save an investigation as an evidence bundle, compare it with another, and send it to a teammate. Viewing a bundle works offline.
-- **Work an incident from start to finish:** Use `groundtruth incident` and `groundtruth recovery` to start an incident from a New Relic issue, check recovery against rules you've reviewed, record notes and a resolution, hand off to the next responder, and turn lessons into reviewed playbooks.
-- **Stay in the terminal:** Run `groundtruth` to open the full-screen workspace. You can watch what the agent is doing step by step and review approval requests in place. The CLI approves and sends nothing until you choose, and the default choice is Deny. [CONFIRM: workspace behavior]
+- **Stay in the terminal:** Run `groundtruth` to open the full-screen workspace. You can watch what the agent is doing step by step and review approval requests in place. The CLI approves and sends nothing until you choose, and the default choice is Deny.
 - **Automate and extend:** Use JSON output and exit codes in scripts and CI pipelines, and install skills for AI coding assistants such as Claude Code.
 
 ## Controls
@@ -27,15 +26,14 @@ The CLI uses the same Autopilot agent as the New Relic UI, with the same knowled
 
 ## Requirements
 
-The Ground Truth CLI requires:
+To use the Ground Truth CLI, you need:
 
-- Advanced compute (advanced CCU) pricing
-- Autopilot turned on for your organization
-- A role with Autopilot access, plus read access to run NRQL queries and entity searches for each account you query
+- **Pricing:** Advanced compute (advanced CCU) pricing.
+- **Autopilot:** Autopilot turned on for your organization.
+- **Permissions:** A role with Autopilot access, plus read access to run NRQL queries and entity searches for each account you query.
+- **Operating system:** macOS, Linux, or Windows, on Intel/AMD or ARM.
 
 Autopilot usage through the CLI isn't billed during Public Preview.
-
-The CLI runs on macOS, Linux, and Windows, on Intel/AMD or ARM.
 
 ## Get started
 
