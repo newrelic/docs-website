@@ -5,7 +5,7 @@ releaseDate: '2026-12-01'
 learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/autopilot/connect-to-aws-devops-agent/'
 ---
 
-Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident simultaneously. Autopilot covers the application layer (error rates, latency, traces, and deployments), while the AWS DevOps Agent covers AWS infrastructure, including IAM policy chains, Aurora and RDS configuration, CloudTrail activity, and VPC subnet exhaustion. When the AWS DevOps Agent completes its investigation, Autopilot merges both sets of findings into a single response in the **Autopilot** panel.
+Autopilot now connects to the AWS DevOps Agent so both agents investigate an incident simultaneously. Autopilot covers the application layer (error rates, latency, traces, and deployments), while the AWS DevOps Agent covers AWS infrastructure, including IAM policy chains, Aurora and RDS configuration, CloudTrail activity, and VPC subnet exhaustion. When the AWS DevOps Agent completes its investigation, Autopilot merges both sets of findings into a single response in the **New Relic AI** panel.
 
 ## Key Capabilities
 
@@ -35,7 +35,7 @@ In New Relic:
 
 ## Getting Started
 
-* In New Relic, click Autopilot, click ..., then click Configure.
+* In New Relic, click New Relic AI, click ..., then click Configure.
 * Enable Agent connectors and join the preview for your account.
 * Under AWS DevOps Agent, enter your bearer token, AWS region, and agent space ID.
 * Click Test and save. New Relic confirms it can reach your agent space. The connection is live for all Autopilot runs in that account.
