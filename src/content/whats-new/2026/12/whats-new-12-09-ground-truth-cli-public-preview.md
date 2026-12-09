@@ -7,8 +7,6 @@ learnMoreLink: 'https://docs.newrelic.com/docs/agentic-ai/ground-truth-cli/overv
 
 During an incident, switching between your terminal and a browser costs time and context. The New Relic Ground Truth CLI brings Ground Truth's operational context and New Relic's built-in Autopilot AI agent directly into your terminal. You can query telemetry, run investigations, and get AI-assisted root-cause analysis based on your New Relic data without leaving your command line.
 
-The CLI collects command/error telemetry (operation, durationMs, exitCode, errorKind, CLI version, OS/arch, and account/org context) to improve reliability and understand usage—without capturing prompts, NRQL text, entity names, file paths, or credentials—and that users can opt out via GROUNDTRUTH_TELEMETRY=off or config.
-
 The Ground Truth CLI is now available in Public Preview. Any organization that meets the [requirements](https://docs.newrelic.com/docs/agentic-ai/ground-truth-cli/install/#prerequisites) can opt in, with no invitation needed.
 
 
