@@ -44,7 +44,12 @@ receivers:
 
 By default, `EXPLAIN` runs directly as the monitoring user, and PostgreSQL checks table privileges at plan time. That means row-locking or write statements fail with `permission denied` unless the monitoring user has write access, which it should never have.
 
-To collect query plans for locking or write statements without granting write access to the monitoring user, create the following function in each database:
+To collect query plans for locking or write statements without granting write access to the monitoring user, create a `SECURITY DEFINER` helper function and give it a dedicated, non-superuser owner.
+
+### Create the explain plan function [#create-function]
+
+Create the following function in every database to enable `EXPLAIN` plans on locking/write queries.
+
 
 ```sql
 CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
@@ -64,13 +69,13 @@ BEGIN
     EXECUTE 'PREPARE otel_explain_stmt AS ' || l_query;
 
     SELECT COALESCE(array_length(parameter_types, 1), 0) INTO v_param_count
-    FROM pg_prepared_statements WHERE name = 'otel_explain_stmt';
+    FROM pg_prepared_statements WHERt';
 
     IF v_param_count > 0 THEN
         FOR i IN 1..v_param_count LOOP
-            v_nulls := v_nulls || CASE WHEN i > 1 THEN ', ' ELSE '' END || 'null';
+            v_nulls := v_nulls || CASE '' END || 'null';
         END LOOP;
-        v_nulls := '(' || v_nulls || ')';
+        v_nulls := '(' || v_nulls ||
     END IF;
 
     EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE otel_explain_stmt' || v_nulls INTO v_plan;
@@ -78,29 +83,25 @@ BEGIN
     RETURN v_plan;
 EXCEPTION WHEN OTHERS THEN
     IF EXISTS (SELECT 1 FROM pg_prepared_statements WHERE name = 'otel_explain_stmt') THEN
-        DEALLOCATE otel_explain_stmt;
+        DEALLOCATE otel_explain_stmt
     END IF;
     RAISE;
 END;
 $$;
 
--- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- Own the function with a dedicatedCURITY DEFINER
 -- function runs as its owner, so a superuser owner would let a compromised
--- collector read password hashes (pg_authid), read server files, or run OS
+-- collector read password hashes (pes, or run OS
 -- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
--- grant the owner pg_read_all_data (that role can still read pg_authid).
-CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-GRANT USAGE ON SCHEMA public TO otel_explain_owner;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
-
--- Covers tables created later by your application. Set <TABLE_OWNER> to the role
--- that owns your application tables.
-ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
-
--- Only if you also need plans for write or row-locking statements
--- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
--- (never the statement itself) and runs read-only, so it allows no actual writes.
--- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+-- grant the owner pg_read_all_data pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
 
 ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
 
@@ -108,9 +109,25 @@ REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ```
 
-The function owner must be a dedicated non-superuser role with `SELECT` on the schemas you need query plans for (and write access only if you need write-statement plans). Because it isn't a superuser, a compromised collector can't use the function to read password hashes, read server files, or run OS commands. Those actions all fail with permission denied. `REVOKE ... FROM PUBLIC` ensures only the monitoring user can call it.
+### Grant the function owner access to your tables [#grant-owner]
 
-Replace `YOUR_TABLE_OWNER` with the role that owns your application tables, usually your application or migration user. Repeat the `GRANT USAGE`, `GRANT SELECT`, and `ALTER DEFAULT PRIVILEGES` lines for each additional schema you need query plans for.
+Run the following in every database where you created the explain plan function. The function owner needs `SELECT` on the tables you want plans for. If your application tables are in schemas other than `public`, repeat the `GRANT USAGE`, `GRANT SELECT`, and `ALTER DEFAULT PRIVILEGES` lines for each of those schemas, replacing `public` with the schema name.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with the
+-- role that owns your application tables, usually your application or migration user.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+Because the owner isn't a superuser, a compromised collector can't use the function to read password hashes, read server files, or run OS commands. Those actions all fail with `permission denied`. `REVOKE ... FROM PUBLIC` ensures only the monitoring user can call the function.
 
 ### Execution plan collection mechanics [#mechanics]
 
