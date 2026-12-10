@@ -144,7 +144,8 @@ async function generateSnippets() {
     }
   });
 
-  const index = `// AUTO-GENERATED - DO NOT EDIT
+  const index = `/* eslint-disable prettier/prettier, react/jsx-pascal-case */
+// AUTO-GENERATED - DO NOT EDIT
 // Run: yarn generate:snippets
 ${
   targetLocale
