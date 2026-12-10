@@ -368,12 +368,12 @@ test('round-trips custom heading ids that contain underscores', async () => {
 });
 
 test('round-trips a real reusable-snippet component without a hand-written handlers.mjs entry', async () => {
-  // ApmNodejsPrerequisites is a real committed snippet (see
-  // src/components/snippets/apm/nodejs/prerequisites.mdx) - the fallback in
+  // PpCalloutPublicPreview is a real committed snippet (see
+  // src/components/snippets/pp-callout/public-preview.mdx) - the fallback in
   // both serialize-mdx.mjs and deserialize-html.mjs recognizes it as a
   // current snippet name and uses the generic component handler, with no
   // entry for it in handlers.mjs.
-  const input = `<ApmNodejsPrerequisites agentName="Node.js" />`;
+  const input = `<PpCalloutPublicPreview featureName="Logs" />`;
 
   const mdx = await deserializeHTML(await serializeMDX(input));
   expect(mdx).toEqual(input);

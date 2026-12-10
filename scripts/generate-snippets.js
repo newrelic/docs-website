@@ -39,12 +39,9 @@ async function generateSnippets() {
     fs.mkdirSync(snippetsDir, { recursive: true });
   }
 
+  // Snippets.js is gitignored and imported by MDXContainer.js, so it's
+  // written even when there are zero snippets.
   const mdxFiles = findMdxFiles(snippetsDir);
-
-  if (mdxFiles.length === 0) {
-    console.log('⚠️  No MDX snippets found');
-    return;
-  }
 
   // @mdx-js/mdx is ESM-only; this script is CommonJS (required from gatsby-node.js
   // and run directly as a CLI script), so it has to load the compiler dynamically.
@@ -59,6 +56,15 @@ async function generateSnippets() {
 
   for (const { filePath, relativePath } of mdxFiles) {
     const componentName = pathToComponentName(relativePath);
+
+    // Guard: the name is emitted as a JS identifier and a JSX tag; an invalid
+    // one is a syntax error in Snippets.js that fails every locale's build.
+    if (!/^[A-Z][A-Za-z0-9_]*$/.test(componentName)) {
+      throw new Error(
+        `Invalid snippet file name: "${relativePath}" becomes "${componentName}", which isn't a valid component name.\n` +
+          `   Use only letters, digits, hyphens and folders, starting with a letter.`
+      );
+    }
 
     // Guard: duplicate name within the snippets folder
     if (componentNames.has(componentName)) {
@@ -164,7 +170,7 @@ ${snippets
   .map(({ componentName, props }) => {
     const defaultsEntries = Object.entries(props)
       .map(([name, { default: def, type }]) =>
-        type === 'boolean' ? `${name}: ${def}` : `${name}: '${def}'`
+        type === 'boolean' ? `${name}: ${def}` : `${name}: ${JSON.stringify(def)}`
       )
       .join(', ');
 

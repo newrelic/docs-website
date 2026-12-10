@@ -28,6 +28,7 @@ describe('generateSnippets', () => {
   // snapshot/restore is needed here.
   const withTempSnippet = async (filename, content, run) => {
     const file = path.join(snippetsDir, filename);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, content);
     try {
       await run();
@@ -49,10 +50,31 @@ describe('generateSnippets', () => {
     // Compiling should reject with a clear error rather than produce broken
     // or silently-wrong output.
     await withTempSnippet(
-      '__brace-check.mdx',
+      'brace-check.mdx',
       'The payload looks like { foo: bar } when decoded.\n',
       async () => {
         await expect(generateSnippets()).rejects.toThrow();
+      }
+    );
+  });
+
+  test('rejects a file name that would not be a valid component name', async () => {
+    await withTempSnippet('5xx-errors.mdx', 'Hello\n', async () => {
+      await expect(generateSnippets()).rejects.toThrow(/Invalid snippet file name/);
+    });
+  });
+
+  test('emits a prop default containing a quote as a valid string literal', async () => {
+    await withTempSnippet(
+      'quote-check.mdx',
+      `{/* PROPS: agentName="New Relic's agent" */}\n{props.agentName}\n`,
+      async () => {
+        await generateSnippets();
+        const index = fs.readFileSync(
+          path.join(snippetsDir, '../Snippets.js'),
+          'utf-8'
+        );
+        expect(index).toContain(`agentName: "New Relic's agent"`);
       }
     );
   });

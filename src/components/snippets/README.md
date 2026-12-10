@@ -36,7 +36,7 @@ src/components/snippets/
 └── ReuseableWarning.mdx       → <ReuseableWarning />
 ```
 
-**Naming convention:** folder path + filename → PascalCase component name. Path separators (`/`) and hyphens (`-`) become capital letters.
+**Naming convention:** folder path + filename → PascalCase component name. Path separators (`/`) and hyphens (`-`) become capital letters. Use only letters, digits, hyphens and folders, starting with a letter: `5xx-errors.mdx` or `v2.0/setup.mdx` halt the build with an "Invalid snippet file name" error.
 
 | File Path | Component Name |
 |-----------|----------------|
@@ -287,7 +287,11 @@ yarn watch:snippets
 
 ### Generated files
 
-`src/components/Snippets.js` and everything under `src/components/snippets/.generated/` are auto-generated — do not edit them manually. They're committed to the repo so the build doesn't require a generation step to succeed from a clean clone before first run.
+`src/components/Snippets.js` and everything under `src/components/snippets/.generated/` are build output (see above) and gitignored — don't edit them.
+
+### Renaming or deleting a snippet
+
+A page that uses a snippet name that no longer exists still builds, but renders an empty block in place of the snippet. Before renaming or deleting a snippet file, search `src/content` and `src/i18n/content` for `<OldComponentName` and update every page that uses it.
 
 ---
 
