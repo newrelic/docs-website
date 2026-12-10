@@ -244,6 +244,15 @@ const dispatchFlow = (node) => {
     return symbol ? { type: 'text', value: symbol } : [];
   }
 
+  // Raw JSX <video> replaces animated GIFs: keep the clip as an image-style
+  // link (aria-label is its alt text) so the text and URL aren't lost.
+  if (node.name === 'video') {
+    const url = attributeText(findAttribute('src', node)) || '';
+    const alt = attributeText(findAttribute('aria-label', node)) || '';
+    const title = attributeText(findAttribute('title', node));
+    return { type: 'image', url, alt, title: title || null };
+  }
+
   // Raw JSX <img> (as opposed to markdown ![]() syntax, which already
   // arrives as a proper mdast `image` node) - lowercase HTML tag names have
   // no component-name concept, so they're not on any author's radar as
@@ -487,6 +496,15 @@ const dispatchText = (node) => {
     const name = attributeText(findAttribute('name', node));
     const symbol = ICON_TEXT_EQUIVALENTS[name];
     return symbol ? { type: 'text', value: symbol } : [];
+  }
+
+  // Raw JSX <video> replaces animated GIFs: keep the clip as an image-style
+  // link (aria-label is its alt text) so the text and URL aren't lost.
+  if (node.name === 'video') {
+    const url = attributeText(findAttribute('src', node)) || '';
+    const alt = attributeText(findAttribute('aria-label', node)) || '';
+    const title = attributeText(findAttribute('title', node));
+    return { type: 'image', url, alt, title: title || null };
   }
 
   if (node.name === 'img') {

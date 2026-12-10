@@ -44,7 +44,12 @@ receivers:
 
 By default, `EXPLAIN` runs directly as the monitoring user, and PostgreSQL checks table privileges at plan time. That means row-locking or write statements fail with `permission denied` unless the monitoring user has write access, which it should never have.
 
-To collect query plans for locking or write statements without granting write access to the monitoring user, create the following function in each database:
+To collect query plans for locking or write statements without granting write access to the monitoring user, create a `SECURITY DEFINER` helper function and give it a dedicated, non-superuser owner.
+
+### Create the explain plan function [#create-function]
+
+Create the following function in every database to enable `EXPLAIN` plans on locking/write queries.
+
 
 ```sql
 CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
@@ -84,8 +89,61 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- function runs as its owner, so a superuser owner would let a compromised
+-- collector read password hashes (pg_authid), read server files, or run OS
+-- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
+-- grant the owner pg_read_all_data (that role can still read pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
+
+REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ```
+
+### Find your table schemas and owners [#find-owners]
+Run the following query in every database where you created the explain plan function. It lists each schema and owner pair for your tables, views, materialized views, and foreign tables. A schema appears more than once if different roles own objects in it. Use the schemas and owners in the next step.
+
+```sql
+SELECT n.nspname AS schema, pg_get_userbyid(c.relowner) AS owner, count(*) AS relations
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','m','v','f')
+  AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND n.nspname !~ '^pg_'
+GROUP BY n.nspname, pg_get_userbyid(c.relowner)
+ORDER BY schema, owner;
+```
+
+### Grant the function owner access to your tables [#grant-owner]
+
+Run the following SQL statements as a superuser, or as a member of the table owner role, in every database where you created the explain plan function. The function owner needs `SELECT` on the tables you need query plans for. Using the results from the previous step, update the statements before running them:
+
+* Repeat the `GRANT USAGE` and `GRANT SELECT` lines for each schema, replacing `public` with the schema name.
+* Repeat the `ALTER DEFAULT PRIVILEGES` line for each schema and owner pair, replacing `public` and `YOUR_TABLE_OWNER` with those values.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with
+-- the owner from the previous step. Add one line per owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+Because the owner isn't a superuser, a compromised collector can't use the function to read password hashes, read server files, or run OS commands. Those actions all fail with `permission denied`. `REVOKE ... FROM PUBLIC` ensures only the monitoring user can call the function.
 
 ### Execution plan collection mechanics [#mechanics]
 
