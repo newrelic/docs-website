@@ -309,18 +309,14 @@ export const fetchAndDeserializeFiles = async ({
     const batches = createFileUriBatches({ fileUris });
 
     console.log(
-      `[Batch ${batchUid || 'unknown'}] Created ${
-        batches.length
-      } batches of files for locale ${locale}.`
+      `[Batch ${batchUid || 'unknown'}] Created ${batches.length} batches of files for locale ${locale}.`
     );
 
     const zips = (
       await Promise.all(batches.map(fetchTranslatedFilesZip(locale)))
     ).filter(Boolean);
 
-    console.log(
-      `[Batch ${batchUid || 'unknown'}] Downloaded ${zips.length} zips`
-    );
+    console.log(`[Batch ${batchUid || 'unknown'}] Downloaded ${zips.length} zips`);
 
     const files = zips.flatMap(extractFiles(locale));
 
@@ -335,9 +331,7 @@ export const fetchAndDeserializeFiles = async ({
     return slugStatuses;
   } catch (error) {
     console.log(
-      `[Batch ${
-        batchUid || 'unknown'
-      }] Error processing batch for locale ${locale}: ${error.message}`
+      `[Batch ${batchUid || 'unknown'}] Error processing batch for locale ${locale}: ${error.message}`
     );
     console.log(error);
 
