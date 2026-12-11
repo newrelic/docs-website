@@ -1,0 +1,242 @@
+---
+title: "Configure a proxy for Agent Control on Kubernetes"
+metaDescription: "Learn how to configure Agent Control to work through a proxy on Kubernetes, including a proxy that inspects TLS with its own CA."
+tags:
+  - new-relic-control
+  - agent-control
+  - proxy
+  - kubernetes
+freshnessValidatedDate: never
+---
+
+Installing Agent Control on Kubernetes deploys several components that each make outbound network requests. When your network routes traffic through a proxy, each component needs its own proxy configuration. This page covers the most common setup: a proxy that inspects TLS with its own certificate authority (CA) and requires no username or password.
+
+The following components make outbound requests during installation and operation. Each one is configured separately.
+
+| Component | What it does | Values key |
+|---|---|---|
+| Flux installation job | Runs `helm repo add` and installs Flux | `installation` |
+| Flux `source-controller` | Downloads Helm charts and OCI artifacts | `agentControlCd.chartValues.flux2.sourceController` |
+| Agent Control | OpAMP, OAuth2, and Fleet Control communication | `agentControlDeployment.chartValues.proxy` |
+| System identity job | Creates the system identity against New Relic | `agentControlDeployment.chartValues.systemIdentity` |
+| Sub-agents | Send their own data to New Relic | Not covered, see [Managed agents](#agents) |
+
+## Configuration approach [#configuration-approach]
+
+You keep the proxy settings in their own file, `proxy-values.yaml`, and pass it to Helm with an extra `--values` flag when you install Agent Control. Helm merges it with the rest of your values, so you do not edit any other file. Steps 1 to 3 create the namespace, the CA ConfigMap, and that file. Step 4 installs Agent Control with it.
+
+<Callout variant="tip">
+  If your proxy only tunnels connections and does not inspect TLS, you do not need a CA. Skip step 2 and remove the `extraVolumes`, `extraVolumeMounts`, `volumes`, and `volumeMounts` blocks from step 3. The `HTTPS_PROXY` and `NO_PROXY` variables are enough.
+</Callout>
+
+## Install with proxy settings [#install]
+
+### Step 1: Create the namespace [#step-1]
+
+Use the namespace where you install Agent Control (the default is `newrelic-agent-control`) in every command below.
+
+```bash
+kubectl create namespace newrelic-agent-control
+```
+
+### Step 2: Create the ConfigMap with the proxy CA [#step-2]
+
+`proxy-ca.pem` is the CA of your proxy in PEM format. The key must be named `ca-certificates.crt`, because the mount in step 3 uses it as `subPath`. Create the ConfigMap before you install.
+
+```bash
+kubectl create configmap proxy-ca --from-file=ca-certificates.crt=./proxy-ca.pem -n newrelic-agent-control
+```
+
+### Step 3: Create the proxy values file [#step-3]
+
+Save the blocks below as `proxy-values.yaml`, and replace the proxy URL with yours.
+
+<Callout variant="caution">
+  Helm merges maps from several files, but it replaces a list as a whole. If another values file of yours already sets one of the lists in these blocks (`extraEnv`, `extraVolumes`, `extraVolumeMounts`, `volumes`, or `volumeMounts`) at the same place, the one from the last `--values` flag wins and the other entries are lost. In that case, copy those entries into `proxy-values.yaml`.
+</Callout>
+
+```yaml
+installation:
+  extraEnv:
+    - name: HTTPS_PROXY
+      value: http://proxy.example.com:8080
+    - name: NO_PROXY
+      value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+  extraVolumes:
+    - name: proxy-ca
+      configMap:
+        name: proxy-ca
+  extraVolumeMounts:
+    - name: proxy-ca
+      mountPath: /etc/ssl/certs/ca-certificates.crt
+      subPath: ca-certificates.crt
+
+agentControlCd:
+  chartValues:
+    flux2:
+      sourceController:
+        extraEnv:
+          - name: HTTPS_PROXY
+            value: http://proxy.example.com:8080
+          - name: NO_PROXY
+            value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+        volumes:
+          - name: proxy-ca
+            configMap:
+              name: proxy-ca
+        volumeMounts:
+          - name: proxy-ca
+            mountPath: /etc/ssl/certs/ca-certificates.crt
+            subPath: ca-certificates.crt
+
+agentControlDeployment:
+  chartValues:
+    proxy:
+      url: http://proxy.example.com:8080
+    extraVolumes:
+      - name: proxy-ca
+        configMap:
+          name: proxy-ca
+    extraVolumeMounts:
+      - name: proxy-ca
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+    systemIdentity:
+      extraVolumes:
+        - name: proxy-ca
+          configMap:
+            name: proxy-ca
+      extraVolumeMounts:
+        - name: proxy-ca
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+```
+
+`NO_PROXY` must contain the address of the Kubernetes API service. Otherwise, Flux cannot reach the cluster API through the proxy and the `source-controller` restarts in a loop. The example `10.0.0.0/8` covers clusters whose services use `10.x.x.x`. Find your address and add it to `NO_PROXY` if it is outside that range:
+
+```bash
+kubectl get service kubernetes -n default -o jsonpath='{.spec.clusterIP}'
+```
+
+For the full list of proxy options of Agent Control, see the [Agent Control settings reference](/docs/new-relic-control/agent-control/configuration-reference#proxy).
+
+### Step 4: Install [#step-4]
+
+Add `proxy-values.yaml` as the last `--values` flag of your install command:
+
+```bash
+helm upgrade --install agent-control-bootstrap newrelic/agent-control-bootstrap \
+  -n newrelic-agent-control --create-namespace \
+  --values <your-values-file>.yaml --values proxy-values.yaml
+```
+
+Put it after your own values file, so that the proxy settings are the last ones that Helm applies.
+
+#### Example of the merged values [#merged-example]
+
+```yaml
+global:
+  cluster: my-cluster
+  licenseKey: 0123456789abcdef0123456789abcdef01234567
+
+installation:
+  extraEnv:
+    - name: HTTPS_PROXY
+      value: http://proxy.example.com:8080
+    - name: NO_PROXY
+      value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+  extraVolumes:
+    - name: proxy-ca
+      configMap:
+        name: proxy-ca
+  extraVolumeMounts:
+    - name: proxy-ca
+      mountPath: /etc/ssl/certs/ca-certificates.crt
+      subPath: ca-certificates.crt
+
+agentControlCd:
+  chartValues:
+    flux2:
+      sourceController:
+        extraEnv:
+          - name: HTTPS_PROXY
+            value: http://proxy.example.com:8080
+          - name: NO_PROXY
+            value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+        volumes:
+          - name: proxy-ca
+            configMap:
+              name: proxy-ca
+        volumeMounts:
+          - name: proxy-ca
+            mountPath: /etc/ssl/certs/ca-certificates.crt
+            subPath: ca-certificates.crt
+
+agentControlDeployment:
+  chartValues:
+    proxy:
+      url: http://proxy.example.com:8080
+    extraVolumes:
+      - name: proxy-ca
+        configMap:
+          name: proxy-ca
+    extraVolumeMounts:
+      - name: proxy-ca
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+    systemIdentity:
+      organizationId: 11111111-2222-3333-4444-555555555555
+      parentIdentity:
+        clientId: example-client-id
+        clientSecret: example-client-secret
+      extraVolumes:
+        - name: proxy-ca
+          configMap:
+            name: proxy-ca
+      extraVolumeMounts:
+        - name: proxy-ca
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+    config:
+      fleet_control:
+        fleet_id: example-fleet-id
+```
+
+### Step 5: Verify [#step-5]
+
+Check the following:
+
+* The pods are running: `kubectl get pods -n newrelic-agent-control`.
+* Both Flux releases are ready: `kubectl get helmrelease -n newrelic-agent-control`.
+* The logs have no `x509` or connection errors: `kubectl logs -n newrelic-agent-control deploy/agent-control`.
+
+#### Check that each component has the proxy [#check-components]
+
+The installation and system identity jobs are deleted when they succeed, so `kubectl exec` and `kubectl logs` cannot reach them. Helm keeps their manifests, so read them with `helm get hooks`. Each command prints nothing if the proxy is missing in that component.
+
+| Component | Command | Expected output |
+|---|---|---|
+| Flux installation job | `helm get hooks agent-control-bootstrap -n newrelic-agent-control \| grep -iE proxy` | `HTTPS_PROXY`, `NO_PROXY`, and the `proxy-ca` volume |
+| System identity job | `helm get hooks agent-control-deployment -n newrelic-agent-control \| grep -iE proxy` | `--proxy-url "<your proxy URL>"` and the `proxy-ca` volume |
+| Flux `source-controller` | `kubectl get deploy source-controller -n newrelic-agent-control -o jsonpath='{range .spec.template.spec.containers[*].env[*]}{.name}={.value}{"\n"}{end}' \| grep -i proxy` | `HTTPS_PROXY=...` and `NO_PROXY=...` |
+| Agent Control | `kubectl get cm local-data-agent-control -n newrelic-agent-control -o yaml \| grep -n -i -A3 proxy` | `proxy:` and `url: <your proxy URL>` |
+
+The first command also matches the uninstall job, which is expected.
+
+Agent Control does not log the proxy it uses. To confirm that its traffic goes through the proxy, check the logs of your proxy for the New Relic hosts, for example `system-identity-oauth.service.newrelic.com` and `publickeys.newrelic.com`. An `HTTP Error 502 Bad Gateway` in the Agent Control log also means that the request reached a proxy.
+
+If you see proxy-related errors, [troubleshoot proxy issues](/docs/new-relic-control/agent-control/troubleshooting#k8s-proxy).
+
+## After installation [#after-installation]
+
+### Rotate the CA [#rotate-ca]
+
+A file mounted with `subPath` does not change when you update the ConfigMap, so the running pods keep the old CA. After you replace the ConfigMap, restart the components:
+
+```bash
+kubectl rollout restart deployment -n newrelic-agent-control
+```
+
+## Managed agents [#agents]
+
+Configuring the proxy in Agent Control does not configure it for the agents it manages. This page does not cover the agents. Each agent has its own proxy settings, and the exact keys are in the documentation of that agent. If the agent traffic has to go through the proxy, set them in the configuration of each agent. If the proxy inspects TLS, mount the proxy CA there in the same way.
