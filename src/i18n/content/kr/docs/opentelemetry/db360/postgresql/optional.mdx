@@ -35,14 +35,18 @@ receivers:
 ```
 
 <Callout variant="tip">
-  `cert_file`/`key_file`은(는) PostgreSQL 서버에서 상호 TLS(클라이언트 인증서 인증)를 요구하는 경우에만 필요하며, 대부분의 설정에서는 서버를 확인하기 위해 `ca_file`만 필요합니다. Amazon RDS/Aurora의 경우 적절한 [RDS CA 인증서 번들](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL-certificate-rotation.html)을 다운로드하여 `ca_file`에서 참조하십시오. 자체 서명된 인증서가 있는 인스턴스에 대해 테스트할 때만 `insecure_skip_verify: true` (기본값)을 유지하고, 프로덕션 환경에서는 절대 사용하지 마십시오.
+`cert_file`/`key_file`은(는) PostgreSQL 서버에서 상호 TLS(클라이언트 인증서 인증)를 요구하는 경우에만 필요하며, 대부분의 설정에서는 서버를 확인하기 위해 `ca_file`만 필요합니다. Amazon RDS/Aurora의 경우 적절한 [RDS CA 인증서 번들](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL-certificate-rotation.html)을 다운로드하여 `ca_file`에서 참조하십시오. 자체 서명된 인증서가 있는 인스턴스에 대해 테스트할 때만 `insecure_skip_verify: true` (기본값)을 유지하고, 프로덕션 환경에서는 절대 사용하지 마십시오.
 </Callout>
 
 ## 쓰기 문에 대한 쿼리 계획 [#query]
 
 기본적으로 `EXPLAIN`은(는) 모니터링 사용자로 직접 실행되며, PostgreSQL은 계획 시점에 테이블 권한을 확인합니다. 이는 모니터링 사용자에게 쓰기 권한이 없는 한 행 잠금 또는 쓰기 문이 `permission denied` (으)로 실패한다는 것을 의미하지만, 모니터링 사용자는 절대 쓰기 권한을 가져서는 안 됩니다.
 
-모니터링 사용자에게 쓰기 액세스 권한을 부여하지 않고 잠금 또는 쓰기 문에 대한 쿼리 계획을 수집하려면 각 데이터베이스에 다음 함수를 생성하십시오:
+모니터링 사용자에게 쓰기 권한을 부여하지 않고 잠금 또는 쓰기 문에 대한 쿼리 계획을 수집하려면, `SECURITY DEFINER` 도우미 함수를 생성하고 슈퍼유저가 아닌 전용 소유자를 지정하십시오.
+
+### explain plan 함수를 생성하십시오. [#create-function]
+
+잠금/쓰기 쿼리에서 `EXPLAIN` 계획을 활성화하려면 모든 데이터베이스에 다음 함수를 생성하십시오.
 
 ```sql
 CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
@@ -82,8 +86,62 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- function runs as its owner, so a superuser owner would let a compromised
+-- collector read password hashes (pg_authid), read server files, or run OS
+-- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
+-- grant the owner pg_read_all_data (that role can still read pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
+
+REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ```
+
+### 테이블 스키마 및 소유자 찾기 [#find-owners]
+
+explain plan 함수를 생성한 모든 데이터베이스에서 다음 쿼리를 실행하십시오. 테이블, 뷰, 구체화된 뷰 및 외부 테이블에 대한 각 스키마와 소유자 쌍을 나열합니다. 서로 다른 역할이 해당 스키마 내의 객체를 소유하고 있는 경우 스키마가 두 번 이상 나타납니다. 다음 단계에서 스키마와 소유자를 사용하십시오.
+
+```sql
+SELECT n.nspname AS schema, pg_get_userbyid(c.relowner) AS owner, count(*) AS relations
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','m','v','f')
+  AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND n.nspname !~ '^pg_'
+GROUP BY n.nspname, pg_get_userbyid(c.relowner)
+ORDER BY schema, owner;
+```
+
+### 함수 소유자에게 테이블에 대한 액세스 권한 부여 [#grant-owner]
+
+explain plan 함수를 생성한 모든 데이터베이스에서 슈퍼유저 또는 테이블 소유자 역할의 멤버로서 다음 SQL 문을 실행하십시오. 함수 소유자는 쿼리 계획이 필요한 테이블에 대한 `SELECT`이(가) 필요합니다. 이전 단계의 결과를 사용하여 명령문을 실행하기 전에 업데이트하십시오:
+
+* 각 스키마에 대해 `GRANT USAGE` 및 `GRANT SELECT` 줄을 반복하고 `public`을(를) 스키마 이름으로 바꾸십시오.
+* 각 스키마와 소유자 쌍에 대해 `ALTER DEFAULT PRIVILEGES` 줄을 반복하고, `public` 및 `YOUR_TABLE_OWNER`를 해당 값으로 바꾸십시오.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with
+-- the owner from the previous step. Add one line per owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+소유자는 슈퍼유저가 아니므로 손상된 수집기는 이 함수를 사용하여 암호 해시를 읽거나, 서버 파일을 읽거나, OS 명령을 실행할 수 없습니다. 이러한 작업은 모두 `permission denied`(으)로 인해 실패합니다. `REVOKE ... FROM PUBLIC`은(는) 모니터링 사용자만 함수를 호출할 수 있도록 보장합니다.
 
 ### 실행 계획 수집 메커니즘 [#mechanics]
 
@@ -93,15 +151,15 @@ GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ## 관련 문서 [#related]
 
 <DocTiles>
-  <DocTile title="자체 호스팅 환경에서의 계측" path="/docs/opentelemetry/db360/postgresql/hosted">
-    뉴렐릭을 사용하여 자체 호스팅 환경에서 PostgreSQL 모니터링을 설정하는 방법을 알아보십시오.
-  </DocTile>
+<DocTile title="자체 호스팅 환경에서의 계측" path="/docs/opentelemetry/db360/postgresql/hosted">
+뉴렐릭을 사용하여 자체 호스팅 환경에서 PostgreSQL 모니터링을 설정하는 방법을 알아보십시오.
+</DocTile>
 
-  <DocTile title="지표 참조" path="/docs/opentelemetry/db360/postgresql/metrics-reference">
-    NRDOT Collector가 수집하는 사용 가능한 메트릭에 대해 알아보십시오.
-  </DocTile>
+<DocTile title="지표 참조" path="/docs/opentelemetry/db360/postgresql/metrics-reference">
+NRDOT Collector가 수집하는 사용 가능한 메트릭에 대해 알아보십시오.
+</DocTile>
 
-  <DocTile title="문제 해결, 해결 가이드" path="/docs/opentelemetry/db360/postgresql/troubleshooting">
-    PostgreSQL 모니터링의 일반적인 문제를 해결하는 방법을 알아보십시오.
-  </DocTile>
+<DocTile title="문제 해결, 해결 가이드" path="/docs/opentelemetry/db360/postgresql/troubleshooting">
+PostgreSQL 모니터링의 일반적인 문제를 해결하는 방법을 알아보십시오.
+</DocTile>
 </DocTiles>

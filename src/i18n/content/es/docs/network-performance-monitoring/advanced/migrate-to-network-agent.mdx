@@ -1,0 +1,634 @@
+---
+title: Migre de kTranslate al agente New Relic Network
+tags:
+  - Integrations
+  - Network monitoring
+  - Migration
+metaDescription: Move your network monitoring deployments from the kTranslate container image to the New Relic Network Agent.
+freshnessValidatedDate: '2026-12-09T00:00:00.000Z'
+translationType: machine
+---
+
+Monitoreo de red ha recopilado los datos de la red con la imagen de contenedor de kTranslate. New Relic ahora compila, publica y brinda soporte para su reemplazo, el agente de red de New Relic. En adelante, New Relic lanza correcciones y mejoras solo para el agente de red de New Relic. Para cada contenedor, actualice dos rutas en el archivo de configuración y, luego, vuelva a crear el contenedor con la nueva imagen.
+
+## Qué cambia [#whats-changing]
+
+El agente de red de New Relic funciona de la misma manera que kTranslate y lee los mismos archivos de configuración, pero algunas diferencias afectan el despliegue:
+
+<table>
+<thead>
+<tr>
+<th style={{ width: "220px" }}>
+Configuración
+</th>
+
+<th>
+kTranslate
+</th>
+
+<th>
+Agente New Relic Network
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Imagen del contenedor
+</td>
+
+<td>
+`kentik/ktranslate:v2`
+</td>
+
+<td>
+`newrelic/network-agent:latest`, publicado en [Docker Hub](https://hub.docker.com/r/newrelic/network-agent/tags)
+</td>
+</tr>
+
+<tr>
+<td>
+Rutas en `snmp-base.yaml`
+</td>
+
+<td>
+`/etc/ktranslate/profiles`
+
+`/etc/ktranslate/mibs.db`
+</td>
+
+<td>
+`/etc/network-agent/profiles`
+
+`/etc/network-agent/mibs.db`
+</td>
+</tr>
+
+<tr>
+<td>
+`docker run` indicadores y variables de entorno
+</td>
+
+<td>
+Por ejemplo, `-snmp`, `-nr_account_id`, `NEW_RELIC_API_KEY` y `KENTIK_MERAKI_API_KEY`
+</td>
+
+<td>
+Mismos nombres y valores. Cambie cualquier ruta bajo `/etc/ktranslate` a la misma ruta bajo `/etc/network-agent`.
+</td>
+</tr>
+
+<tr>
+<td>
+Nombre de contenedor sugerido
+</td>
+
+<td>
+`ktranslate-$CONTAINER_SERVICE`
+</td>
+
+<td>
+`network-agent-$CONTAINER_SERVICE`
+</td>
+</tr>
+
+<tr>
+<td>
+`collector.name` en los logs y las métricas del agente
+</td>
+
+<td>
+`ktranslate`
+</td>
+
+<td>
+`network-agent`
+</td>
+</tr>
+
+<tr>
+<td>
+`logtype` en los logs del agente
+</td>
+
+<td>
+`ktranslate-health`
+</td>
+
+<td>
+`nr.ktranslate-health`
+</td>
+</tr>
+
+<tr>
+<td>
+Prefijo en los mensajes de log del agente
+</td>
+
+<td>
+`KTranslate`
+</td>
+
+<td>
+`NetworkAgent`
+</td>
+</tr>
+
+<tr>
+<td>
+Métodos de instalación compatibles
+</td>
+
+<td>
+Paquete de Docker, Podman y Linux
+</td>
+
+<td>
+Docker
+</td>
+</tr>
+</tbody>
+</table>
+
+**Qué se mantiene igual:** los dispositivos conservan las entidades y el historial, y los nombres de las métricas no cambian. La clave de licencia, el ID de la cuenta, la región y las variables de entorno como `KENTIK_MERAKI_API_KEY` se transfieren tal cual, al igual que los indicadores de `docker run`, aparte de cualquier ruta bajo `/etc/ktranslate`. El atributo `plugin.type` se mantiene como `ktranslate-health`, por lo que las búsquedas de log y las alertas que filtran por él siguen funcionando. Solo las consultas que filtran por `collector.name`, `logtype` o el texto del log del agente necesitan actualizaciones. Para obtener más detalles, consulte el [paso 8 de la migración de Docker](#migrate-docker).
+
+## Antes de que empieces [#before-you-begin]
+
+Antes de migrar, prepare cada host:
+
+1. En cada host de Docker, enumere los contenedores de kTranslate:
+
+   ```shell
+   docker ps -a --format "{{.ID}}  {{.Names}}  {{.Image}}" | grep ktranslate
+   ```
+
+   La salida se ve así:
+
+   ```
+   3297b134a352  ktranslate-snmp   kentik/ktranslate:v2
+   4962a854b386  ktranslate-sflow  kentik/ktranslate:v2
+   ```
+
+2. Tome nota de los ajustes que utilizó para iniciar cada contenedor. Si ya no tiene el comando `docker run` original, `docker inspect` los muestra:
+
+   ```shell
+   # Flags passed after the image name
+   docker inspect --format '{{json .Config.Cmd}}' $CONTAINER_NAME
+   # Environment variables (this includes your license key, so don't share the output)
+   docker inspect --format '{{json .Config.Env}}' $CONTAINER_NAME
+   # Files mounted into the container, such as snmp-base.yaml
+   docker inspect --format '{{json .HostConfig.Binds}}' $CONTAINER_NAME
+   # Published ports, network mode, and restart policy
+   docker inspect --format '{{json .HostConfig.PortBindings}} {{.HostConfig.NetworkMode}} {{.HostConfig.RestartPolicy.Name}}' $CONTAINER_NAME
+   ```
+
+3. Haga una copia de seguridad de cada archivo `snmp-base.yaml` antes de editarlo.
+
+4. Asegúrese de que los hosts puedan extraer la nueva imagen:
+
+   * **A través de un registro interno:** copie la nueva imagen en el registro y, luego, use el nombre de la imagen del registro en los comandos de esta página:
+
+     ```shell
+     docker pull newrelic/network-agent:latest
+     docker tag newrelic/network-agent:latest $YOUR_REGISTRY/newrelic/network-agent:latest
+     docker push $YOUR_REGISTRY/newrelic/network-agent:latest
+     ```
+
+   * **Desde Quay.io:** Si los hosts extrajeron kTranslate de Quay.io, asegúrese de que puedan acceder a Docker Hub. La imagen del agente de red de New Relic está publicada en Docker Hub.
+
+   Los hosts que ya extraen kTranslate de Docker Hub no necesitan ningún cambio.
+
+## Migrar un despliegue de Docker [#migrate-docker]
+
+Primero migre un contenedor y compruebe que reporta todos sus dispositivos antes de migrar el resto. Cada contenedor deja de enviar datos mientras se realiza el cambio. Repita los pasos 1-7 para cada contenedor, luego finalice con los pasos 8 y 9:
+
+1. Descargue la nueva imagen. Descárguela mientras el contenedor antiguo sigue en ejecución, de modo que el contenedor nuevo pueda iniciarse en cuanto detenga el antiguo:
+
+   ```shell
+   docker pull newrelic/network-agent:latest
+   ```
+
+2. Detenga el contenedor antiguo:
+
+   ```shell
+   docker stop ktranslate-$CONTAINER_SERVICE
+   ```
+
+   Si la política de reinicio del contenedor anterior es `always`, desactívela también para que el contenedor no vuelva a iniciarse cuando se reinicie Docker o el host:
+
+   ```shell
+   docker update --restart=no ktranslate-$CONTAINER_SERVICE
+   ```
+
+3. En el archivo `snmp-base.yaml` del contenedor, actualice las dos rutas bajo `global`:
+
+   ```yaml
+   global:
+     mib_profile_dir: /etc/network-agent/profiles
+     mibs_db: /etc/network-agent/mibs.db
+   ```
+
+   Si el archivo no tiene una línea `mibs_db`, actualice solo `mib_profile_dir`.
+
+   Cambie el archivo solo después de detener el contenedor anterior. kTranslate no puede utilizar las rutas nuevas, por lo que si el contenedor antiguo se reiniciara con ellas, se seguiría reiniciando.
+
+   <Callout variant="important">
+   No omita este paso, ni siquiera para los contenedores de flujo y syslog. Con las rutas `/etc/ktranslate` antiguas, el agente New Relic Network no puede cargar sus perfiles de SNMP, por lo que el contenedor se detiene justo después de iniciarse y se sigue reiniciando.
+   </Callout>
+
+4. Inicie el nuevo contenedor con el comando `docker run` original, cambiando el nombre del contenedor y la imagen. Si algún indicador o montaje en el comando usa una ruta bajo `/etc/ktranslate`, como `-mapping /etc/ktranslate/config.json`, cámbielo a la misma ruta bajo `/etc/network-agent`. Mantenga el mismo valor `-service_name`: establece el atributo `tags.container_service` en los datos, por lo que todo lo que se filtre por él seguirá funcionando. Por ejemplo, este es el comando para el sondeo de SNMP:
+
+   ```shell
+   docker run -d --name network-agent-$CONTAINER_SERVICE \
+     --restart unless-stopped --pull=always -p 162:1620/udp \
+     -v `pwd`/snmp-base.yaml:/snmp-base.yaml \
+     -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+     newrelic/network-agent:latest \
+     -snmp /snmp-base.yaml \
+     -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+     -metrics=jchf \
+     -tee_logs=true \
+     -service_name=$CONTAINER_SERVICE \
+     -snmp_discovery_on_start=true \
+     -snmp_discovery_min=180 \
+     nr1.snmp
+   ```
+
+   Para ver los comandos de cada tipo de contenedor, consulte [Comandos de ejemplo](#example-commands).
+
+5. Compruebe que el nuevo contenedor se inició:
+
+   ```shell
+   docker logs network-agent-$CONTAINER_SERVICE 2>&1 | grep "Running --"
+   ```
+
+   Debería ver una línea como `NetworkAgent Running -- version 0.0.5 (build v0.0.5)`. Una vez que comience a reportar, el contenedor también aparecerá como `network-agent` en la consulta de seguimiento en el [paso 9 de la migración de Docker](#migrate-docker).
+
+6. Compruebe que el nuevo contenedor informe todos los dispositivos que informaba el antiguo. Espere al menos dos intervalos de sondeo después de que se inicie (`global.poll_time_sec` en `snmp-base.yaml`), luego ejecute esta consulta en New Relic. Reemplace `YOUR_CONTAINER_SERVICE` con el valor `-service_name` del contenedor y asegúrese de que el periodo de tiempo comience antes de detener el contenedor antiguo:
+
+   ```sql
+   FROM Metric
+   SELECT filter(count(*), WHERE collector.name = 'ktranslate') AS 'kTranslate',
+     filter(count(*), WHERE collector.name = 'network-agent') AS 'New Relic Network Agent'
+   WHERE instrumentation.provider = 'kentik'
+   AND tags.container_service = 'YOUR_CONTAINER_SERVICE'
+   AND provider != 'kentik-agent'
+   FACET device_name
+   SINCE 3 hours ago
+   LIMIT MAX
+   ```
+
+   Cada fila es un dispositivo, con el número de puntos de datos que cada agente envió para él. Todo dispositivo que tenga datos en **kTranslate** también debe tener datos en el **agente de red de New Relic**. Un `0` en el **agente de red de New Relic** significa que el nuevo contenedor aún no reporta ese dispositivo. Si el contenedor no usa `-service_name`, omita la línea `tags.container_service`. La consulta luego cubre todos los contenedores. La línea `provider` omite las métricas de estado del propio agente, que de otro modo mostrarían el contenedor antiguo como un dispositivo faltante.
+
+   Para otros tipos de contenedores, cambie la consulta:
+
+   * **Flujo de red:** use `FROM KFlow` en lugar de `FROM Metric` y omita la línea `provider`.
+   * **Syslog:** utilice `FROM Log`, reemplace la línea `tags.container_service` con `AND plugin.type = 'ktranslate-syslog'` y omita la línea `provider`. Esta versión abarca todos los contenedores de syslog en conjunto.
+
+   Si falta un dispositivo, busque errores que lo mencionen en los logs del contenedor. Para SNMP, compruebe también que `devices` en `snmp-base.yaml` todavía incluya el dispositivo.
+
+   ```shell
+   docker logs network-agent-$CONTAINER_SERVICE 2>&1 | grep "$DEVICE_NAME"
+   ```
+
+7. Cuando el nuevo contenedor reporte todos los dispositivos, elimine el anterior:
+
+   ```shell
+   docker rm ktranslate-$CONTAINER_SERVICE
+   ```
+
+   Hasta que elimine el contenedor antiguo, puede revertir los cambios: detenga el contenedor nuevo, restaure la copia de seguridad de `snmp-base.yaml` y ejecute `docker start ktranslate-$CONTAINER_SERVICE`. Si desactivó la política de reinicio del contenedor antiguo, vuelva a activarla con `docker update --restart=unless-stopped ktranslate-$CONTAINER_SERVICE`.
+
+8. Actualice las consultas, las alertas y los dashboards que monitorean al agente en sí. Las métricas y las entidades del dispositivo no cambian, por lo que los dashboards y las alertas creados a partir de ellas siguen funcionando. Actualice cualquier elemento que identifique al agente, como las consultas en [Monitoreo del estado del contenedor de Docker](/docs/network-performance-monitoring/advanced/network-agent-container-health):
+
+   * **`collector.name`:** cambie `'ktranslate'` por `'network-agent'`. En la barra de búsqueda de logs, use `collector.name:"network-agent"`.
+   * **`logtype`:** cambie `'ktranslate-health'` a `'nr.ktranslate-health'`.
+   * **Texto del log del agente:** cambie `KTranslate` a `NetworkAgent`, como se describe en [Buscar los logs del agente](#agent-logs). En las búsquedas de la línea de inicio, cambie también `Version` a `version`.
+
+   Si algunos de los contenedores aún ejecutan kTranslate, haga coincidir cualquiera de los valores:
+
+   ```sql
+   FROM Log SELECT *
+   WHERE collector.name IN ('ktranslate', 'network-agent')
+   AND message LIKE '%Running --%'
+   ```
+
+   Esta consulta encuentra la línea de inicio de ambos agentes: kTranslate escribe `Version` y el agente New Relic Network escribe `version`, y ambas líneas contienen `Running --`. Verifique las condiciones de alerta de NRQL y los widgets del dashboard para los mismos valores.
+
+9. Compruebe cuáles de los contenedores ejecutan el agente de red de New Relic. Ejecute esta consulta. Las filas que muestran `ktranslate` en la columna **Agent** son contenedores que aún debe migrar:
+
+   ```sql
+   FROM Metric
+   SELECT latest(ver) AS 'Version'
+   FACET collector.name AS 'Agent', host AS 'Host', svc AS 'Container service'
+   WHERE provider = 'kentik-agent'
+   AND instrumentation.name = 'heartbeat'
+   SINCE 1 hour ago
+   ```
+
+   Un contenedor que haya migrado aparece con `network-agent` una vez que comienza a informar. Su antigua fila `ktranslate` desaparece cuando el intervalo de tiempo de la consulta ya no incluye datos del contenedor antiguo.
+
+### Comandos de ejemplo [#example-commands]
+
+Estos son los comandos predeterminados de las guías de configuración, actualizados para el agente de red de New Relic. Si personalizó el comando original, conserve sus propios indicadores y cambie el nombre del contenedor, la imagen y cualquier ruta en `/etc/ktranslate`. Mantenga cualquier indicador `-nr_region` que haya establecido, como `-nr_region=GOV` para FedRAMP.
+
+<CollapserGroup>
+<Collapser id="snmp-polling-command" title="Sondeo SNMP">
+```shell
+docker run -d --name network-agent-$CONTAINER_SERVICE \
+  --restart unless-stopped --pull=always -p 162:1620/udp \
+  -v `pwd`/snmp-base.yaml:/snmp-base.yaml \
+  -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+  newrelic/network-agent:latest \
+  -snmp /snmp-base.yaml \
+  -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+  -metrics=jchf \
+  -tee_logs=true \
+  -service_name=$CONTAINER_SERVICE \
+  -snmp_discovery_on_start=true \
+  -snmp_discovery_min=180 \
+  nr1.snmp
+```
+</Collapser>
+
+<Collapser id="snmp-traps-command" title="Traps de SNMP (contenedor dedicado)">
+```shell
+docker run -d --name network-agent-$CONTAINER_SERVICE \
+  --restart unless-stopped --pull=always -p 162:1620/udp \
+  -v `pwd`/traps-base.yaml:/snmp-base.yaml \
+  -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+  newrelic/network-agent:latest \
+  -snmp /snmp-base.yaml \
+  -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+  -metrics=jchf \
+  -tee_logs=true \
+  -service_name=$CONTAINER_SERVICE \
+  nr1.snmp
+```
+</Collapser>
+
+<Collapser id="network-flow-command" title="Flujo de red">
+```shell
+docker run -d --name network-agent-$CONTAINER_SERVICE \
+  --restart unless-stopped --pull=always --net=host \
+  -v `pwd`/snmp-base.yaml:/snmp-base.yaml \
+  -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+  newrelic/network-agent:latest \
+  -snmp /snmp-base.yaml \
+  -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+  -metrics=jchf \
+  -tee_logs=true \
+  -service_name=$CONTAINER_SERVICE \
+  -flow_only=true \
+  nr1.flow
+```
+</Collapser>
+
+<Collapser id="syslog-command" title="Syslog - log del sistema">
+```shell
+docker run -d --name network-agent-$CONTAINER_SERVICE \
+  --restart unless-stopped --pull=always -p 514:5143/udp \
+  -v `pwd`/snmp-base.yaml:/snmp-base.yaml \
+  -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+  newrelic/network-agent:latest \
+  -snmp /snmp-base.yaml \
+  -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+  -metrics=jchf \
+  -tee_logs=true \
+  -dns=local \
+  -service_name=$CONTAINER_SERVICE \
+  nr1.syslog
+```
+</Collapser>
+
+<Collapser id="meraki-command" title="De Meraki dashboard API">
+```shell
+docker run -d --name network-agent-$CONTAINER_SERVICE \
+  --restart unless-stopped --pull=always --net=host \
+  -v `pwd`/meraki-base.yaml:/snmp-base.yaml \
+  -e NEW_RELIC_API_KEY=$YOUR_NR_LICENSE_KEY \
+  newrelic/network-agent:latest \
+  -snmp /snmp-base.yaml \
+  -nr_account_id=$YOUR_NR_ACCOUNT_ID \
+  -metrics=jchf \
+  -tee_logs=true \
+  -service_name=$CONTAINER_SERVICE \
+  nr1.snmp
+```
+</Collapser>
+</CollapserGroup>
+
+### Si monta perfiles de SNMP personalizados [#custom-profiles]
+
+Cambie el objetivo de montaje a la nueva carpeta de perfiles. Debe coincidir con el valor `mib_profile_dir` que estableció en el paso 3:
+
+```shell
+-v `pwd`/snmp-profiles/profiles:/etc/network-agent/profiles
+```
+
+### Si despliega con Docker Compose, Kubernetes o scripts [#deployment-pipelines]
+
+Realice los mismos cambios en los archivos de despliegue y, luego, vuelva a desplegar para que las herramientas vuelvan a crear cada contenedor:
+
+* Cambie la imagen de `kentik/ktranslate:v2`, o cualquier etiqueta de versión que haya fijado, a `newrelic/network-agent:latest`.
+* Actualice las dos rutas en el archivo `snmp-base.yaml` que despliega, como se describe en el paso 3.
+* Cambie cualquier objetivo de montaje o ruta de indicador bajo `/etc/ktranslate`, como los perfiles personalizados, a la misma ruta bajo `/etc/network-agent`.
+* Conserve los indicadores y las variables de entorno tal como están.
+
+Por ejemplo, este es el cambio en un archivo de Docker Compose:
+
+```yaml
+services:
+  network-agent-snmp:
+    image: newrelic/network-agent:latest  # was kentik/ktranslate:v2
+    volumes:
+      - ./snmp-base.yaml:/snmp-base.yaml
+    # Keep your existing command, ports, and environment settings.
+```
+
+Luego, finalice con los [pasos 8 y 9 de la migración de Docker](#migrate-docker).
+
+### Obtener versiones más recientes [#newer-versions]
+
+El agente de red de New Relic no se actualiza solo. Con la etiqueta `latest`, un contenedor adopta una versión más reciente cuando lo vuelve a crear, ya que `--pull=always` extrae la imagen más reciente cuando Docker crea el contenedor. Reiniciar un contenedor existente mantiene la versión que ya tiene.
+
+Para mover un contenedor a la versión más reciente, elimínelo y vuelva a ejecutar el comando `docker run`:
+
+```shell
+docker rm -f network-agent-$CONTAINER_SERVICE
+```
+
+Para ejecutar una versión específica en su lugar, reemplace `latest` con una etiqueta de versión de [Docker Hub](https://hub.docker.com/r/newrelic/network-agent/tags), por ejemplo `newrelic/network-agent:$VERSION`. Las etiquetas de versión de kTranslate, como `kt-2023-02-28-4294815650`, no se aplican a la nueva imagen.
+
+## Migrar un despliegue de paquete de Podman o Linux [#migrate-podman-linux]
+
+<Callout variant="caution">
+Las instalaciones de paquetes de Podman y Linux no son compatibles con el agente de red de New Relic. Mueva estos despliegues a Docker.
+</Callout>
+
+Puede conservar los archivos `snmp-base.yaml` y la configuración existentes. [Instale Docker](https://docs.docker.com/engine/install/) en el host y, a continuación, siga los pasos para la configuración actual:
+
+<CollapserGroup>
+<Collapser id="from-podman" title="Desde Podman">
+Para pasar de Podman a Docker:
+
+1. Enumere los contenedores de kTranslate:
+
+   ```shell
+   podman ps -a --format "{{.ID}}  {{.Names}}  {{.Image}}" | grep ktranslate
+   ```
+
+2. Tome nota de los indicadores, las variables de entorno, los archivos montados y los puertos de cada contenedor. `podman inspect` acepta las mismas opciones de `--format` que se muestran en [Antes de comenzar](#before-you-begin).
+
+3. Detenga el contenedor Podman:
+
+   ```shell
+   podman stop $CONTAINER_NAME
+   ```
+
+   Si una unidad de systemd lo inicia automáticamente, deshabilite esa unidad también.
+
+4. En el archivo `snmp-base.yaml` del contenedor, actualice las dos rutas en `global`, como se describe en el [paso 3 de la migración de Docker](#migrate-docker).
+
+5. Inicie el contenedor con Docker, usando el comando correspondiente de [Comandos de ejemplo](#example-commands) y los mismos indicadores y archivos que anotó en el paso 2.
+
+6. Cuando el contenedor nuevo reporte todos los dispositivos (consulte el [paso 6 de la migración de Docker](#migrate-docker)), elimine el contenedor de Podman:
+
+   ```shell
+   podman rm $CONTAINER_NAME
+   ```
+
+Luego, finalice con los [pasos 8 y 9 de la migración de Docker](#migrate-docker).
+</Collapser>
+
+<Collapser id="from-linux-package" title="Desde un paquete de Linux">
+La configuración actual está en dos archivos:
+
+* `/etc/ktranslate/snmp-base.yaml`: los dispositivos y la configuración de detección
+* `/etc/default/ktranslate.env`: el ID de la cuenta, la clave de licencia y los indicadores del agente en `KT_FLAGS`
+
+Para pasar a Docker:
+
+1. Copie el archivo de configuración a una carpeta de trabajo y otorgue la propiedad al ID de usuario 1000, que es con el que se ejecuta el contenedor:
+
+   ```shell
+   mkdir -p ~/network-agent && cd ~/network-agent
+   sudo cp /etc/ktranslate/snmp-base.yaml .
+   sudo chown 1000:1000 snmp-base.yaml
+   ```
+
+   Si personalizó los perfiles en `/etc/ktranslate/profiles`, copie también esa carpeta y móntela como se describe en [Si monta perfiles SNMP personalizados](#custom-profiles).
+
+2. Edite la copia:
+
+   * Actualice las dos rutas en `global`, como se describe en el [paso 3 de la migración de Docker](#migrate-docker).
+   * Si el agente recibe trampas SNMP, cambie `trap.listen` de `0.0.0.0:162` a `0.0.0.0:1620`. Docker publica el puerto de host 162 en este puerto.
+
+3. Cree el comando `docker run` a partir del comando correspondiente en [Comandos de ejemplo](#example-commands):
+
+   * Use los valores de `NR_ACCOUNT_ID` y `NEW_RELIC_API_KEY` de `/etc/default/ktranslate.env`.
+   * Agregue cualquier otro indicador de `KT_FLAGS` que el comando aún no incluya.
+   * Si uno de esos indicadores apunta a un archivo bajo `/etc/ktranslate`, copie el archivo en la carpeta de trabajo, móntelo en el contenedor bajo `/etc/network-agent` y apunte el indicador a esa ruta.
+   * Para syslog, omita `-syslog.source=0.0.0.0:514`. El contenedor escucha en el puerto 5143 y `-p 514:5143/udp` lo publica en el puerto 514 del host.
+
+4. Detenga y deshabilite el servicio kTranslate para que libere sus puertos:
+
+   ```shell
+   sudo systemctl disable --now ktranslate
+   ```
+
+5. Desde la carpeta que contiene `snmp-base.yaml`, ejecute el comando `docker run`.
+
+6. Cuando el nuevo contenedor informe todos sus dispositivos (consulte el [paso 6 de la migración de Docker](#migrate-docker)), desinstale el paquete:
+
+   ```shell
+   # Yum
+   sudo yum remove ktranslate
+   # Apt
+   sudo apt-get remove ktranslate
+   ```
+
+Hasta que desinstale el paquete, puede revertir los cambios: detenga el contenedor y ejecute `sudo systemctl enable --now ktranslate`.
+
+Luego, finalice con los [pasos 8 y 9 de la migración de Docker](#migrate-docker).
+</Collapser>
+</CollapserGroup>
+
+## Buscar los logs del agente [#agent-logs]
+
+El agente de red de New Relic escribe sus logs en la salida del contenedor. Para leerlos, ejecute:
+
+```shell
+docker logs network-agent-$CONTAINER_SERVICE
+```
+
+Si el contenedor se ejecuta con `-tee_logs=true`, como en los comandos de ejemplo, el agente también envía estos registros a [New Relic Logs](/docs/logs/ui-data/use-logs-ui).
+
+En comparación con kTranslate, cada línea nombra el agente como `network-agent/` seguido del valor `-service_name`, en lugar de `ktranslate/`. Para ver los demás cambios en los logs, consulte [Qué cambia](#whats-changing).
+
+Por ejemplo, para un contenedor con `-service_name=snmp`, kTranslate escribe esta línea de inicio:
+
+```
+2021-12-06T22:30:01.123+00:00 ktranslate/snmp [Info] KTranslate Running -- Version kt-2021-12-06-1546870234; Build Mon Dec  6 22:22:56 UTC 2021
+```
+
+El agente de red de New Relic lo escribe así:
+
+```
+2026-11-03T10:15:02.123+00:00 network-agent/snmp [Info] NetworkAgent Running -- version 0.0.5 (build v0.0.5)
+```
+
+## Resolución de problemas [#troubleshooting]
+
+<CollapserGroup>
+<Collapser id="container-keeps-restarting" title="El nuevo contenedor sigue reiniciándose">
+Los logs del contenedor muestran un error como `There was an error when setting up the /etc/ktranslate/mibs.db mibDB database and the /etc/ktranslate/profiles profiles`. El `snmp-base.yaml` todavía tiene las rutas antiguas.
+
+Actualice las rutas como se describe en el [paso 3 de la migración de Docker](#migrate-docker) y, luego, vuelva a crear el contenedor: ejecute `docker rm -f network-agent-$CONTAINER_SERVICE` y, a continuación, el comando `docker run`.
+</Collapser>
+
+<Collapser id="container-name-in-use" title="docker run falla porque el nombre del contenedor ya está en uso">
+Otro contenedor ya tiene ese nombre, por ejemplo, de un intento anterior. Elimínelo con `docker rm -f $CONTAINER_NAME` o elija un nombre diferente.
+</Collapser>
+
+<Collapser id="port-in-use" title="docker run falla porque un puerto ya está asignado o en uso">
+Algo todavía retiene el puerto 162 (traps) o 514 (syslog), generalmente el servicio o contenedor kTranslate antiguo. Deténgalo primero:
+
+* Docker: `docker stop ktranslate-$CONTAINER_SERVICE`
+* Podman: `podman stop $CONTAINER_NAME`
+* Paquete de Linux: `sudo systemctl disable --now ktranslate`
+</Collapser>
+
+<Collapser id="traps-missing-after-linux" title="Los traps de SNMP dejan de llegar después de pasar de un paquete de Linux">
+Dentro del contenedor, el agente escucha los traps en el puerto 1620. En el `snmp-base.yaml`, establezca `trap.listen` en `0.0.0.0:1620` y publique el puerto con `-p 162:1620/udp`.
+</Collapser>
+
+<Collapser id="discovery-permission-error" title="La detección falla con un error de permisos">
+El contenedor se ejecuta como ID de usuario 1000 y necesita escribir en `snmp-base.yaml`. Ejecute `sudo chown 1000:1000 snmp-base.yaml`. Para obtener más detalles, consulte [El contenedor está funcionando pero el trabajo de detección no comienza](/docs/network-performance-monitoring/troubleshooting/chtimes-error).
+</Collapser>
+
+<Collapser id="health-queries-empty" title="Las consultas o alertas de estado no muestran datos después de migrar">
+Todavía filtran por el texto del log `collector.name = 'ktranslate'`, `logtype = 'ktranslate-health'` o `KTranslate`. Actualícelos como se describe en el [paso 8 de la migración de Docker](#migrate-docker).
+</Collapser>
+
+<Collapser id="old-version-after-update" title="Un contenedor aún ejecuta una versión anterior">
+Reiniciar un contenedor no extrae una imagen más reciente. Vuelva a crear el contenedor como se describe en [Obtener versiones más recientes](#newer-versions).
+</Collapser>
+</CollapserGroup>
+
+## Línea de tiempo [#timeline]
+
+Estas son las fechas clave para la migración:
+
+* **3 de diciembre de 2026:** el agente de red de New Relic está disponible en Docker Hub.
+
+## Documentos relacionados [#related-docs]
+
+* [Configurar el monitoreo de datos SNMP](/docs/network-performance-monitoring/setup-performance-monitoring/snmp-performance-monitoring)
+* [Configurar el monitoreo de datos de flujo de red](/docs/network-performance-monitoring/setup-performance-monitoring/network-flow-monitoring)
+* [Configurar el monitoreo de syslog de red](/docs/network-performance-monitoring/setup-performance-monitoring/network-syslog-monitoring)
+* [Configurar el dashboard API monitoreo de Meraki](/docs/network-performance-monitoring/setup-performance-monitoring/meraki-api-polling)
+* [Configuración avanzada para Monitoreo de red](/docs/network-performance-monitoring/advanced/advanced-config)
+* [Administrar el contenedor Docker del agente](/docs/network-performance-monitoring/advanced/network-agent-container-management)
+* [Monitorear la salud del contenedor del agente](/docs/network-performance-monitoring/advanced/network-agent-container-health)
