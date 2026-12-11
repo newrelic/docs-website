@@ -9,7 +9,7 @@ const main = async () => {
   if (filePaths.length === 0) {
     // if user did not supply paths, default to all
     filePaths = glob.sync(
-      `${__dirname}/../src{/content/**/*.mdx,/i18n/content/**/*.mdx,/install/**/*.mdx}`
+      `${__dirname}/../src{/content/**/*.mdx,/i18n/content/**/*.mdx,/install/**/*.mdx,/components/snippets/**/*.mdx}`
     );
     // if user supplies a path that is a directory, get all files recursively
     // assumes one path is supplied
