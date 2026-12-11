@@ -1,7 +1,7 @@
 ---
 title: 'Search and reuse your notebooks from any AI agent with the New Relic MCP server'
 summary: 'The New Relic MCP server has two new tools, search_notebooks and get_notebook, that let AI agents find your notebooks and reuse the NRQL queries in them.'
-releaseDate: '2026-12-09'
+releaseDate: '2026-12-10'
 learnMoreLink: 'https://docs.newrelic.com/docs/query-your-data/explore-query-data/notebooks/introduction-notebooks/#notebooks-mcp'
 ---
 
