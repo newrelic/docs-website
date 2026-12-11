@@ -42,7 +42,11 @@ receivers:
 
 Par défaut, `EXPLAIN` s&apos;exécute directement en tant qu&apos;utilisateur de monitoring, et PostgreSQL vérifie les privilèges de table lors de la planification. Cela signifie que les instructions de verrouillage de ligne ou d’écriture échouent avec `permission denied` à moins que l’utilisateur de monitoring n’ait un accès en écriture, ce qu’il ne devrait jamais avoir.
 
-Pour collecter des plans de requête pour les instructions de verrouillage ou d&apos;écriture sans accorder d&apos;accès en écriture à l&apos;utilisateur de monitoring, créez la fonction suivante dans chaque base de données :
+Pour collecter les plans de requêtes pour les instructions de verrouillage ou d’écriture sans accorder d’accès en écriture à l’utilisateur du monitoring, créez une fonction auxiliaire `SECURITY DEFINER` et attribuez-lui un propriétaire dédié qui n’est pas un super-utilisateur.
+
+### Créez la fonction explain plan [#create-function]
+
+Créez la fonction suivante dans chaque base de données pour activer les plans `EXPLAIN` sur les requêtes de verrouillage/écriture.
 
 ```sql
 CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
@@ -82,8 +86,62 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- function runs as its owner, so a superuser owner would let a compromised
+-- collector read password hashes (pg_authid), read server files, or run OS
+-- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
+-- grant the owner pg_read_all_data (that role can still read pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
+
+REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ```
+
+### Trouvez les schémas et les propriétaires de vos tables [#find-owners]
+
+Exécutez la requête suivante dans chaque base de données où vous avez créé la fonction explain plan. Il liste chaque paire de schéma et de propriétaire pour vos tables, vues, vues matérialisées, et tables étrangères. Un schéma apparaît plus d&apos;une fois si différents rôles y possèdent des objets. Utilisez les schémas et les propriétaires à l&apos;étape suivante.
+
+```sql
+SELECT n.nspname AS schema, pg_get_userbyid(c.relowner) AS owner, count(*) AS relations
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','m','v','f')
+  AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND n.nspname !~ '^pg_'
+GROUP BY n.nspname, pg_get_userbyid(c.relowner)
+ORDER BY schema, owner;
+```
+
+### Accordez au propriétaire de la fonction l&apos;accès à vos tables [#grant-owner]
+
+Exécutez les instructions SQL suivantes en tant que superutilisateur, ou en tant que membre du rôle de propriétaire de la table, dans chaque base de données où vous avez créé la fonction de plan d&apos;exécution. Le propriétaire de la fonction a besoin de `SELECT` sur les tables pour lesquelles vous avez besoin de plans de requête. À l&apos;aide des résultats de l&apos;étape précédente, mettez à jour les instructions avant de les exécuter :
+
+* Répétez les lignes `GRANT USAGE` et `GRANT SELECT` pour chaque schéma, en remplaçant `public` par le nom du schéma.
+* Répétez la ligne `ALTER DEFAULT PRIVILEGES` pour chaque paire de schéma et de propriétaire, en remplaçant `public` et `YOUR_TABLE_OWNER` par ces valeurs.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with
+-- the owner from the previous step. Add one line per owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+Comme le propriétaire n’est pas un super-utilisateur, un collecteur compromis ne peut pas utiliser la fonction pour lire les hacher de mots de passe, lire les fichiers du serveur, ou exécuter des commandes du système d’exploitation. Toutes ces actions échouent avec `permission denied`. `REVOKE ... FROM PUBLIC` garantit que seul l’utilisateur du monitoring peut appeler la fonction.
 
 ### Mécanismes de collecte du plan d’exécution [#mechanics]
 
