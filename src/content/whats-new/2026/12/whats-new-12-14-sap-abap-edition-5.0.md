@@ -5,7 +5,7 @@ releaseDate: '2026-12-14'
 learnMoreLink: 'https://docs.newrelic.com/docs/sap-solutions/abap-edition/overview/'
 ---
 
-New Relic Observability for SAP – ABAP Edition 5.0 is now available (released November 23, 2026). This release introduces a redesigned data collection engine built to handle high data volumes across complex SAP landscapes, adds improved logging for faster troubleshooting and support, reduces the manual configuration needed to get started, and expands coverage with new data providers across SAP Cloud ALM and SAP BTP.
+New Relic Observability for SAP – ABAP Edition 5.0 is now available. This release introduces a redesigned data collection engine built to handle high data volumes across complex SAP landscapes, adds improved logging for faster troubleshooting and support, reduces the manual configuration needed to get started, and expands coverage with new data providers across SAP Cloud ALM and SAP BTP.
 
 ## Key highlights
 
