@@ -35,14 +35,18 @@ receivers:
 ```
 
 <Callout variant="tip">
-  `cert_file`/`key_file` são necessários apenas se o seu servidor PostgreSQL exigir TLS mútuo (autenticação de certificado de cliente); a maioria das configurações precisa apenas de `ca_file` para verificar o servidor. Para o Amazon RDS/Aurora, baixe o [pacote de certificados de CA do RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL-certificate-rotation.html) apropriado e referencie-o em `ca_file`. Deixe `insecure_skip_verify: true` (o padrão) apenas para testes em instâncias com certificados autoassinados, nunca em produção.
+`cert_file`/`key_file` são necessários apenas se o seu servidor PostgreSQL exigir TLS mútuo (autenticação de certificado de cliente); a maioria das configurações precisa apenas de `ca_file` para verificar o servidor. Para o Amazon RDS/Aurora, baixe o [pacote de certificados de CA do RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL-certificate-rotation.html) apropriado e referencie-o em `ca_file`. Deixe `insecure_skip_verify: true` (o padrão) apenas para testes em instâncias com certificados autoassinados, nunca em produção.
 </Callout>
 
 ## Planos de consulta para instruções de gravação [#query]
 
 Por padrão, `EXPLAIN` é executado diretamente como o usuário de monitoramento, e o PostgreSQL verifica os privilégios de tabela em tempo de planejamento. Isso significa que instruções de bloqueio de linha ou de gravação falham com `permission denied`, a menos que o usuário de monitoramento tenha acesso de gravação, o que ele nunca deve ter.
 
-Para coletar planos de consulta para instruções de bloqueio ou gravação sem conceder acesso de gravação ao usuário de monitoramento, deve-se criar a seguinte função em cada banco de dados:
+Para coletar planos de consulta para instruções de bloqueio ou gravação sem conceder acesso de gravação ao usuário de monitoramento, crie uma função auxiliar `SECURITY DEFINER` e atribua a ela um proprietário dedicado, não superusuário.
+
+### Crie a função do explain plan [#create-function]
+
+Crie a seguinte função em cada banco de dados para habilitar planos de `EXPLAIN` em consultas de bloqueio/gravação.
 
 ```sql
 CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
@@ -82,8 +86,62 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- function runs as its owner, so a superuser owner would let a compromised
+-- collector read password hashes (pg_authid), read server files, or run OS
+-- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
+-- grant the owner pg_read_all_data (that role can still read pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
+
+REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ```
+
+### Encontre os esquemas e proprietários das suas tabelas [#find-owners]
+
+Execute a seguinte consulta em cada banco de dados onde você criou a função explain plan. Ela lista cada par de esquema e proprietário para suas tabelas, views, views materializadas e tabelas estrangeiras. Um esquema aparece mais de uma vez se roles diferentes possuírem objetos nele. Use os esquemas e proprietários na próxima etapa.
+
+```sql
+SELECT n.nspname AS schema, pg_get_userbyid(c.relowner) AS owner, count(*) AS relations
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','m','v','f')
+  AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND n.nspname !~ '^pg_'
+GROUP BY n.nspname, pg_get_userbyid(c.relowner)
+ORDER BY schema, owner;
+```
+
+### Conceda ao proprietário da função acesso às suas tabelas [#grant-owner]
+
+Execute as seguintes instruções SQL como um superusuário, ou como membro da role proprietária da tabela, em cada banco de dados onde você criou a função do explain plan. O proprietário da função precisa de `SELECT` nas tabelas para as quais você precisa de planos de consulta. Usando os resultados da etapa anterior, atualize as instruções antes de executá-las:
+
+* Repita as linhas `GRANT USAGE` e `GRANT SELECT` para cada esquema, substituindo `public` pelo nome do esquema.
+* Repita a linha `ALTER DEFAULT PRIVILEGES` para cada par de esquema e proprietário, substituindo `public` e `YOUR_TABLE_OWNER` por esses valores.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with
+-- the owner from the previous step. Add one line per owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+Como o proprietário não é um superusuário, um coletor comprometido não pode usar a função para ler hashes de senha, ler arquivos do servidor ou executar comandos do sistema operacional. Todas essas ações falham com `permission denied`. `REVOKE ... FROM PUBLIC` garante que apenas o usuário de monitoramento possa chamar a função.
 
 ### Mecânica de coleta do plano de execução [#mechanics]
 
@@ -93,15 +151,15 @@ GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
 ## Documentação relacionada [#related]
 
 <DocTiles>
-  <DocTile title="Instrumentação em ambientes auto-hospedados" path="/docs/opentelemetry/db360/postgresql/hosted">
-    Saiba como configurar o monitoramento do PostgreSQL em ambientes auto-hospedados com o New Relic.
-  </DocTile>
+<DocTile title="Instrumentação em ambientes auto-hospedados" path="/docs/opentelemetry/db360/postgresql/hosted">
+Saiba como configurar o monitoramento do PostgreSQL em ambientes auto-hospedados com o New Relic.
+</DocTile>
 
-  <DocTile title="Referência de métricas" path="/docs/opentelemetry/db360/postgresql/metrics-reference">
-    Saiba mais sobre as métricas disponíveis coletadas pelo NRDOT Collector.
-  </DocTile>
+<DocTile title="Referência de métricas" path="/docs/opentelemetry/db360/postgresql/metrics-reference">
+Saiba mais sobre as métricas disponíveis coletadas pelo NRDOT Collector.
+</DocTile>
 
-  <DocTile title="Guia de solução de problemas" path="/docs/opentelemetry/db360/postgresql/troubleshooting">
-    Saiba como solucionar problemas comuns com o monitoramento do PostgreSQL.
-  </DocTile>
+<DocTile title="Guia de solução de problemas" path="/docs/opentelemetry/db360/postgresql/troubleshooting">
+Saiba como solucionar problemas comuns com o monitoramento do PostgreSQL.
+</DocTile>
 </DocTiles>
