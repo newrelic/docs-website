@@ -1,0 +1,279 @@
+---
+title: Install and configure OpenTelemetry Collector Contrib to monitor NGINX Plus
+metaDescription: 'Install and configure OpenTelemetry Collector Contrib to send NGINX Plus metrics to New Relic.'
+tags:
+  - Integrations
+  - OpenTelemetry
+  - NGINX Plus
+  - OpenTelemetry Collector Contrib
+freshnessValidatedDate: never
+
+contentType: onboarding-install
+audience: [human, ai]
+surface: [cli]
+integration: nginx-plus
+flow:
+  prev: /docs/opentelemetry/integrations/nginx-plus/introduction
+  next: null
+---
+
+This page installs OpenTelemetry Collector Contrib on a Linux host, configures it to scrape NGINX Plus metrics, and verifies that data reaches New Relic. To forward NGINX logs or enable additional metrics, see [Advanced configuration](/docs/opentelemetry/integrations/nginx-plus/advanced-configuration).
+
+## Compatibility and requirements [#requirements]
+
+### Supported
+- NGINX Plus version [R13](https://docs.nginx.com/nginx/releases/#r13) or higher
+- A Linux host running the collector
+
+### Not supported
+- Open source NGINX. Use [Monitor self-hosted NGINX with OpenTelemetry](/docs/opentelemetry/integrations/nginx/nginx-otel-host/) instead.
+
+### You need
+- Valid New Relic [license key](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key)
+- NGINX Plus with the [HTTP API](https://nginx.org/en/docs/http/ngx_http_api_module.html) module enabled
+- [NGINX Prometheus exporter](https://github.com/nginx/nginx-prometheus-exporter) installed and running alongside your NGINX Plus instance to expose HTTP API metrics in Prometheus format
+- Network access from the Linux host to:
+  - NGINX Plus HTTP API endpoint
+  - A [New Relic OTLP](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol) endpoint
+
+<Steps>
+<Step>
+
+## Install OpenTelemetry Collector Contrib [#install]
+
+<Callout variant="tip">
+If any verification step fails, install the missing components before continuing. Need help installing the collector? Check the [OpenTelemetry Collector installation guide](https://github.com/open-telemetry/opentelemetry-collector-contrib).
+</Callout>
+
+</Step>
+<Step>
+
+## Configure the collector [#configure]
+
+Configure the OpenTelemetry Collector to scrape metrics from your NGINX Plus Prometheus exporter and send them to New Relic.
+
+### Configure collector configuration [#install-step-2]
+
+<Callout variant="important">
+**Before editing:** Back up your existing configuration: `sudo cp /etc/otelcol-contrib/config.yaml /etc/otelcol-contrib/config.yaml.backup`
+</Callout>
+
+Edit your collector configuration file (typically `/etc/otelcol-contrib/config.yaml`) and add the following sections. If you already have receivers, processors, or exporters sections, merge these with your existing configuration:
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: 'nginx-plus'
+          scrape_interval: 30s
+          static_configs:
+            - targets: ['<YOUR_PROMETHEUS_EXPORTER_ENDPOINT>']
+processors:
+  batch:
+    send_batch_size: 1024
+    timeout: 30s
+  filter/nginx_metrics:
+    metrics:
+      include:
+        match_type: regexp
+        metric_names:
+          - "nginxplus_connections_.*"
+          - "nginxplus_http_requests_.*"
+          - "nginxplus_ssl_.*"
+      exclude:
+        match_type: regexp
+        metric_names:
+          - "nginxplus_server_.*"
+          - "nginxplus_location_zone_.*"
+          - "nginxplus_cache_.*"
+          - "nginxplus_stream_server_.*"
+          - "nginxplus_upstream_.*"
+          - "nginxplus_stream_upstream_.*"
+          - "nginxplus_stream_zone_sync_zone_.*"
+          - "nginxplus_resolver_.*"
+          - "nginxplus_limit_request_.*"
+          - "nginxplus_limit_connection_.*"
+          - "nginxplus_stream_limit_connection_.*"
+          - "nginxplus_worker_.*"
+  resource/nginx:
+    attributes:
+      - key: nginx.server.endpoint
+        value: "<YOUR_API_STATUS_ENDPOINT>"  # Replace with your endpoint
+        action: insert
+      - key: nginx.deployment.name
+        value: "<DEPLOYMENT_NAME>"                    # Replace with your deployment name
+        action: insert
+  resourcedetection:
+    detectors: [system]
+    system:
+      resource_attributes:
+        host.name:
+          enabled: true
+        host.id:
+          enabled: true
+  transform/nginx:
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["nginx.display.name"], Concat(["server", attributes["nginx.deployment.name"]], ":"))
+      - context: resource
+        statements:
+          - delete_key(attributes, "service.name")
+  transform/metadata_nullify:
+    metric_statements:
+      - context: metric
+        statements:
+          - set(description, "")
+          - set(unit, "")
+exporters:
+  otlp_http:
+    endpoint: ${env:YOUR_NEWRELIC_OTLP_ENDPOINT}
+    headers:
+      api-key: ${env:YOUR_NEW_RELIC_LICENSE_KEY}
+service:
+  pipelines:
+    metrics/nginx:
+      receivers: [prometheus]
+      processors: [batch, filter/nginx_metrics, resourcedetection, resource/nginx, transform/nginx, transform/metadata_nullify]
+      exporters: [otlp_http]
+```
+
+### Configuration parameters [#configuration-parameters]
+
+The following table describes the key configuration parameters:
+
+<table>
+<thead>
+  <tr>
+    <th>Parameter</th>
+    <th>Description</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td>`<YOUR_PROMETHEUS_EXPORTER_ENDPOINT>`</td>
+    <td>Replace with the prometheus exporter endpoint (for example '127.0.0.1:9113')</td>
+  </tr>
+  <tr>
+    <td>`<YOUR_API_STATUS_ENDPOINT>`</td>
+    <td>Replace with the api status endpoint of the NGINX Plus server (for example http:/127.0.0.1/api/9)</td>
+  </tr>
+  <tr>
+    <td>`<DEPLOYMENT_NAME>`</td>
+    <td>Replace with a unique deployment name for this NGINX Plus server (for example `production-web-01`, `staging-api`, `prod-lb-01`)</td>
+  </tr>
+  <tr>
+    <td>`scrape_interval`</td>
+    <td>Interval to collect metrics. The default value is set to `30s`</td>
+  </tr>
+  <tr>
+    <td>`send_batch_size`</td>
+    <td>Number of metrics to batch before sending. The default value is set to `1024`</td>
+  </tr>
+  <tr>
+    <td>`timeout`</td>
+    <td>Maximum time to wait before sending a batch. The default value is set to `30s`</td>
+  </tr>
+  <tr>
+    <td>`nginx.display.name`</td>
+    <td>Display name format for NGINX server in New Relic (automatically generated as "server:`<DEPLOYMENT_NAME>`")</td>
+  </tr>
+</tbody>
+</table>
+
+</Step>
+<Step>
+
+## Set up authentication [#set-environment-otelcol]
+
+Configure secure authentication so the OpenTelemetry Collector can send data to your New Relic account. This step sets up environment variables to keep your credentials secure.
+
+1. Get your New Relic credentials:
+
+   - License Key: Get your license key from the [API Keys UI page](https://one.newrelic.com/admin-portal/api-keys/home)
+   - OTLP Endpoint: Use your region's endpoint from [New Relic OTLP endpoints](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol)
+
+2. Configure the credentials:
+
+   1. Create a systemd override directory:
+
+     ```bash
+     export collector_distro="otelcol-contrib"
+     sudo mkdir -p /etc/systemd/system/${collector_distro}.service.d
+     ```
+
+   2. Create the environment configuration file:
+
+     ```bash
+     cat <<EOF | sudo tee /etc/systemd/system/${collector_distro}.service.d/environment.conf
+     [Service]
+     Environment="NEWRELIC_OTLP_ENDPOINT=<`YOUR_NEWRELIC_OTLP_ENDPOINT>`"
+     Environment="NEWRELIC_LICENSE_KEY=`<YOUR_NEW_RELIC_LICENSE_KEY>`"
+     EOF
+     ```
+     ```
+
+</Step>
+<Step>
+
+## Restart the collector [#start]
+
+Now that everything is configured, start the OpenTelemetry Collector and verify that data is flowing to New Relic.
+
+### Start the collector [#install-step-4]
+
+1. Apply the configuration changes:
+   ```bash
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl restart otelcol-contrib.service
+   ```
+
+2. Verify the service is running:
+   ```bash
+   sudo systemctl status otelcol-contrib.service
+   ```
+   Expected output: `Active: active (running)` with no recent errors
+
+</Step>
+<Step>
+
+## Verify your install [#verify]
+
+1. Check startup logs:
+   ```bash
+   sudo journalctl -u otelcol-contrib.service -n 20
+   ```
+
+2. Generate test traffic (to create metrics):
+   ```bash
+   # Make a few requests to your NGINX Plus server
+   curl http://localhost
+   ```
+
+3. Allow time for initial data to appear in New Relic, then view your NGINX dashboard:
+
+   1. Go to **[one.newrelic.com](https://one.newrelic.com) > Integrations & Agents**.
+   2. Select **Dashboards**, and click **NGINX (OpenTelemetry Collector)** dashboard.
+   3. In the popup window, select your account.
+   4. Click View dashboard, and see your NGINX Plus data in New Relic.
+
+   The NGINX Plus metrics are attached to the `Metric` [event type](/docs/using-new-relic/data/understand-data/new-relic-data-types#events-new-relic). You can [query this data](/docs/using-new-relic/data/understand-data/query-new-relic-data) for troubleshooting purposes or to create custom charts and dashboards.
+
+</Step>
+</Steps>
+
+## Related articles [#related-articles]
+
+- [Advanced configuration](/docs/opentelemetry/integrations/nginx-plus/advanced-configuration) - Enable additional metrics and forward NGINX logs
+- [NGINX Plus metrics reference](/docs/opentelemetry/integrations/nginx-plus/metrics-reference) - Metrics and attributes collected
+
+**Learn more about your data:**
+- [Find and query your NGINX data](/docs/opentelemetry/integrations/nginx/find-and-query-your-data/) - Access dashboards, create custom queries, and set up alerts
+- [Introduction to NRQL](/docs/nrql/get-started/introduction-nrql-new-relics-query-language/) - Learn New Relic's query language for advanced data analysis
+- [Create NRQL alert conditions](/docs/alerts/create-alert/create-alert-condition/create-nrql-alert-conditions/) - Set up custom alerts based on your NGINX Plus metrics
+
+**Explore related monitoring:**
+- [Monitor self-hosted NGINX with OpenTelemetry](/docs/opentelemetry/integrations/nginx/nginx-otel-host/) - For standard NGINX deployments
+- [Monitor NGINX on Kubernetes with OpenTelemetry](/docs/opentelemetry/integrations/nginx/nginx-otel-kubernetes/) - For containerized environments
