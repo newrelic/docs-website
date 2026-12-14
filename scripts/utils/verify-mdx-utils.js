@@ -92,6 +92,7 @@ const readFile = async (filePath) => {
     'src/content/docs/security/new-relic-security/security-bulletins/',
     'src/i18n/content/',
     'src/install/',
+    'src/components/snippets/',
   ];
   const shouldValidateFreshnessDate = !excludeFromFreshnessRegex.some(
     (excludedPath) => filePath.includes(excludedPath)
