@@ -43,7 +43,7 @@ This example redacts only the `password` pattern shown. For additional or custom
 
 Turn on eBPF logs by completing these steps:
 
-1. Update your eBPF agent to version 1.5.0 or later, which New Relic recommends for log reporting.
+1. Update your eBPF agent to version 1.8.2 or later, which New Relic recommends for log reporting.
     * For Kubernetes, refer to [Upgrade the eBPF agent](/docs/ebpf/k8s-installation/#upgrade).
     * For Linux hosts, refer to [Upgrade the eBPF agent](/docs/ebpf/linux-installation/#upgrade).
 2. Confirm the following parameters. Log reporting is on by default, so you only need to set them if you've customized your configuration or previously turned log reporting off:
@@ -51,7 +51,7 @@ Turn on eBPF logs by completing these steps:
     * `logDataFilters.applicationLogReporting.enabled`: Defaults to `true`.
 
     For the full list of log-related parameters, refer to the Configuration parameters section of the [Linux installation](/docs/ebpf/linux-installation/#config-params) or [Kubernetes installation](/docs/ebpf/k8s-installation/#config-params) guide.
-3. (Optional) Turn on any other log sources you want to collect from, such as syslog, journald, or logs your applications send over TCP, UDP, or HTTP. These sources are off by default and require eBPF agent version 1.8.2 or later. For details, see [Log sources](#log-sources).
+3. (Optional) Turn on any other log sources you want to collect from, such as syslog, journald, or logs your applications send over TCP, UDP, or HTTP. These sources are off by default. For details, see [Log sources](#log-sources).
 4. Restart the eBPF agent.
 
 ## Log sources [#log-sources]
@@ -82,7 +82,7 @@ eBPF logs captures application logs only, not infrastructure logs. The eBPF agen
         </tr>
         <tr>
             <td>Syslog</td>
-            <td>Logs your applications write to the local syslog socket.</td>
+            <td>Logs your applications write to the local syslog socket (`/dev/log`). The agent parses messages in the RFC 5424 and RFC 3164 (BSD) formats.</td>
             <td>Off</td>
             <td>`logDataFilters.syslogLogReporting.enabled`</td>
         </tr>
@@ -155,7 +155,7 @@ logDataFilters:
   tcpLogReporting:
     enabled: true
     addresses:
-      - address: "127.0.0.1:514"
+      - address: ":5170"
       - address: ":6514"
         tls:
           enabled: true
@@ -167,7 +167,7 @@ logDataFilters:
       - address: ":5514"
 ```
 
-This example listens for plaintext logs over TCP on `127.0.0.1:514`, for TLS-encrypted logs over TCP on port 6514 on every address of the host, and for plaintext logs over UDP on port 5514.
+This example listens on every address of the host for plaintext logs over TCP on port 5170, for TLS-encrypted logs over TCP on port 6514, and for plaintext logs over UDP on port 5514.
 
   </TabsPageItem>
 
@@ -180,12 +180,13 @@ For the full list of parameters, see the Log data filters section of the [Linux 
 
 Each entry in `addresses` uses one of these formats:
 
-* `"<ip>:<port>"`: Listens only on that address, for example `"127.0.0.1:514"`, or `"[::1]:514"` for IPv6. The agent doesn't treat `"0.0.0.0"` as a wildcard.
 * `":<port>"`: Listens on every local IPv4 and IPv6 address, including loopback and the host or node IP, for example `":514"`.
+* `"<name>:<port>"`: Uses the IP address that a DNS name or Kubernetes Service name resolves to, for example `"logs.example.com:514"`. The agent resolves the name when it starts.
+* `"<ip>:<port>"`: Listens only on that address, for example `"127.0.0.1:514"`, or `"[::1]:514"` for IPv6. The agent doesn't treat `"0.0.0.0"` as a wildcard.
 
 In Kubernetes, keep these in mind:
 
-* A Service ClusterIP isn't a local address, so a `":<port>"` entry doesn't cover it. To capture logs sent to a ClusterIP, add an `"<ip>:<port>"` entry for it.
+* A Service ClusterIP isn't a local address, so a `":<port>"` entry doesn't cover it. To capture logs sent to a Service, add an entry with the Service name (`"<name>:<port>"`) or its ClusterIP (`"<ip>:<port>"`).
 * Pods have their own network namespace, so a pod that sends logs to `127.0.0.1` can't reach the listener. Use a `":<port>"` entry and have your pods send logs to the node IP.
 
 ### TLS and mutual TLS [#tls]
@@ -199,16 +200,20 @@ To require client certificates (mutual TLS), also set `clientCAFile` on Linux or
 
 If the agent can't read the certificate, key, or CA bundle, that address doesn't start. The agent never falls back to plaintext, or to accepting clients without checking their certificates.
 
+The agent captures TLS-encrypted logs only from applications that use OpenSSL (including BoringSSL) or the Go `crypto/tls` package to send them.
+
 ### Limits and behavior [#listener-behavior]
 
 The listeners have these limits and behaviors:
 
 * **Idle connections**: The agent closes a TCP or HTTP connection after 60 seconds without activity. The timer resets only after each 64 bytes received, so the agent disconnects a sender that writes fewer than 64 bytes a minute, such as one that sends only heartbeats. The sender must then reconnect.
 * **Connection limits**: `maxConnections` limits concurrent connections across all TCP addresses, and separately across all HTTP addresses. The default for each is 256. At the limit, the agent accepts the new connection and closes the least recently active one.
-* **One protocol per port**: If the same port appears in more than one list, for example, port 514 in both `tcpLogReporting` and `udpLogReporting`, only one protocol uses it. UDP takes precedence over TCP, and HTTP takes precedence over both. The agent logs a warning.
-* **HTTP requests**: The agent uses only the body of `POST` requests as the log message. The agent doesn't support chunked transfer encoding.
+* **Shared ports**: If the same port appears in more than one list, the agent logs a warning. What it captures depends on the protocols:
+    * **HTTP with TCP, UDP, or both**: The port is used for HTTP only. The agent drops the TCP or UDP entry, so `nr-ebpf-logsink` doesn't listen on that port for those protocols, and the agent doesn't report logs sent over them. For example, if port 8080 appears in both `tcpLogReporting` and `httpLogReporting`, TCP logs sent to port 8080 aren't reported.
+    * **TCP and UDP**: The agent captures both, but labels the TCP logs as `udp`.
+* **HTTP requests**: The agent uses the body of any HTTP/1.x request that has a `Content-Length` header as the log message, whatever the request method. It doesn't capture requests without `Content-Length`, including requests that use chunked transfer encoding. The agent decodes bodies sent with a `Content-Encoding` of `gzip`, `deflate`, or `compress`, and the legacy `x-gzip` and `x-compress`.
 * **Addresses that can't start**: If an address can't start, for example, because another process already uses the port or the agent can't read a certificate, the agent logs an error and skips that address. The agent still captures any logs your applications send to that address, for example to an existing log server on the same port. If no address can start, `nr-ebpf-logsink` exits and doesn't restart.
-* **Network exposure**: A `":<port>"` entry, or an entry with an IP address that other hosts can reach, accepts connections from the network. Restrict access to these ports with your host firewall.
+* **Network exposure**: A `":<port>"` entry, or an entry with an IP address that other hosts can reach, accepts connections from the network. Restrict access to these ports with a firewall on the host or node. In Kubernetes, the agent uses host networking, so a NetworkPolicy might not restrict access to these ports. For TCP and HTTP addresses, you can also turn on mutual TLS so that only clients with a certificate you trust can connect.
 
 ## Automatic detection and backoff [#automatic-backoff]
 
