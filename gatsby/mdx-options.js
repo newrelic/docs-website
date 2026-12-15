@@ -6,6 +6,7 @@ const remarkPlugins = [
   [require('remark-math').default, { singleDollarTextMath: false }],
   require('../remark-plugins/unwrap-jsx-lines'),
   require('../remark-plugins/map-explicit-jsx'),
+  require('../remark-plugins/jsx-style-strings'),
 ];
 
 const rehypePlugins = [
