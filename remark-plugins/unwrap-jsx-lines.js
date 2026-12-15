@@ -108,7 +108,8 @@ const joinParagraph = (paragraph, element) => {
   }
   paragraph.children.push(
     { type: 'text', value: '\n' },
-    { ...element, type: 'mdxJsxTextElement' }
+    // inline for MDX 1, so nothing in it gets restored
+    { ...element, type: 'mdxJsxTextElement', data: { mdx1Inline: true } }
   );
   paragraph.position = {
     start: paragraph.position.start,
@@ -132,6 +133,10 @@ const walk = (node) => {
   }, []);
 
   node.children.forEach((child) => {
+    if (child.data && child.data.mdx1Inline) {
+      return;
+    }
+
     if (child.type === 'mdxJsxFlowElement' && INLINE_ONLY.has(child.name)) {
       unwrapOwnParagraph(child);
     }
