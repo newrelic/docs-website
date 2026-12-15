@@ -41,6 +41,11 @@ const compileMDX = (mdxText, { checks = [] } = {}) => {
       providerImportSource: '@mdx-js/react',
     });
   } catch (error) {
+    // unclosed-tag errors have no position, only `(line:col-…)` in the text
+    const opening = error.line == null && /\((\d+):(\d+)-/.exec(error.reason);
+    if (opening) {
+      [error.line, error.column] = [Number(opening[1]), Number(opening[2])];
+    }
     if (error.line) {
       error.line += offset;
     }
