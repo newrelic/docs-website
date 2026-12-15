@@ -90,7 +90,9 @@ const restore = (element) => {
 };
 
 // MDX 1 read a JSX line right after a text line (no blank line) as part of
-// that paragraph, so nothing inside it got a <p>.
+// that paragraph (`Icon to display.` + newline + `<OptionReference>`), so
+// it shared the paragraph's <p> and nothing inside it got one. Put it back in
+// the paragraph; lift-blocks renders a paragraph holding blocks as a <div>.
 const continuesParagraph = (node, previous) =>
   node.type === 'mdxJsxFlowElement' &&
   previous &&
@@ -99,14 +101,39 @@ const continuesParagraph = (node, previous) =>
   previous.position &&
   node.position.start.line === previous.position.end.line + 1;
 
+const joinParagraph = (paragraph, element) => {
+  const content = element.children.filter((node) => !isBlank(node));
+  if (content.length === 1 && content[0].type === 'paragraph') {
+    element.children = content[0].children;
+  }
+  paragraph.children.push(
+    { type: 'text', value: '\n' },
+    { ...element, type: 'mdxJsxTextElement' }
+  );
+  paragraph.position = {
+    start: paragraph.position.start,
+    end: element.position.end,
+  };
+};
+
 const walk = (node) => {
-  (node.children || []).forEach((child, index, siblings) => {
+  if (!node.children) {
+    return;
+  }
+
+  node.children = node.children.reduce((siblings, child) => {
+    const previous = siblings[siblings.length - 1];
+    if (continuesParagraph(child, previous)) {
+      joinParagraph(previous, child);
+    } else {
+      siblings.push(child);
+    }
+    return siblings;
+  }, []);
+
+  node.children.forEach((child) => {
     if (child.type === 'mdxJsxFlowElement' && INLINE_ONLY.has(child.name)) {
       unwrapOwnParagraph(child);
-    }
-
-    if (continuesParagraph(child, siblings[index - 1])) {
-      return;
     }
 
     if (child.type === 'mdxJsxFlowElement') {
