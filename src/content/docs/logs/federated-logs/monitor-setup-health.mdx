@@ -1,0 +1,198 @@
+---
+title: Monitor setup health
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Monitoring
+metaDescription: "Check the health of your Federated Logs setups, the Flink job that commits your log files, and the write-ahead log on your gateway pods."
+redirects: []
+freshnessValidatedDate: 2026-12-16
+---
+
+To check whether your setups are healthy, your logs are being committed to your tables, and the write-ahead log (WAL) is working, use the setup health indicator, the setup dashboard, and the metrics that the Flink job and the gateway report.
+
+## Monitor setup health [#health]
+
+On the [<DNT>Federated Logs</DNT> home page](https://one.newrelic.com/logger/federated-logs), each setup shows a health indicator, <DNT>**Healthy**</DNT> or <DNT>**Degraded**</DNT>. The indicator is based on the result of your [end-to-end test](/docs/logs/federated-logs/set-up-and-configure-federated-logs#test-setup). A hyphen means health data isn't currently available for that setup. To get a <DNT>**Degraded**</DNT> setup back to the <DNT>**Healthy**</DNT> state, refer to [Troubleshoot <DNT>Federated Logs</DNT>](/docs/logs/federated-logs/troubleshooting#setup-degraded).
+
+To view your pipeline's health in detail, go to [dashboards](https://one.newrelic.com/dashboards) and look for `Federated Logs - <YOUR_SETUP_NAME>`. It covers the path from log ingestion through the <DNT>Pipeline Control gateway</DNT>, S3, SQS, and Flink to your Iceberg table. Terraform creates it by default, unless you set `enable_dashboard` to `false` in `federated-logs.tf` when you [provisioned resources](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources).
+
+
+## Monitor Flink job health [#monitor-flink-job-health]
+
+The Flink job is the Managed Service for Apache Flink application that `data-processing.tf` creates. It reads one queue message per new file and commits the file to the table. After every batch it commits or fails to commit, the Flink job reports metrics prefixed `iceberg.commit.` to your account.
+
+To find these resources in AWS, use the following names, where `<prefix>` is `newrelic-fed-logs-fleet-<fleet_name>`:
+
+* Flink application: `<prefix>-flink-application`
+* Queue: `<prefix>-flink-sqs-queue`
+* Dead-letter queue: `<prefix>-flink-sqs-dlq`
+
+<Callout variant="important">
+Don't purge the queue or the dead-letter queue to clear a backlog. The files stay in S3 but are never committed, so their logs never become queryable.
+</Callout>
+
+- To view commits and failures per setup, run the following query:
+
+   ```sql
+   FROM Metric SELECT
+     filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+     filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+     average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+     average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+   WHERE service.name = 'flink-iceberg-commit-worker'
+   FACET setupName SINCE 1 hour ago
+   ```
+
+   A healthy setup shows **Failed batches** at zero and a steady **Successful batches** count while logs are flowing.
+
+- To identify why batches failed, group the failures by cause:
+
+   ```sql
+   FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+   WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+   FACET errorCategory, setupName SINCE 1 hour ago
+   ```
+
+   To interpret these query results, or to build your own queries and alert conditions, use the following metric definitions:
+
+   <table>
+     <thead>
+       <tr>
+         <th>Metric</th>
+         <th>Description</th>
+       </tr>
+     </thead>
+     <tbody>
+       <tr>
+         <td>`iceberg.commit.success`</td>
+         <td>`1` for a committed batch, `0` for a failed one</td>
+       </tr>
+       <tr>
+         <td>`iceberg.commit.duration_ms`</td>
+         <td>Time spent writing the commit to the table</td>
+       </tr>
+       <tr>
+         <td>`iceberg.commit.e2e_latency_ms`</td>
+         <td>Time from log ingestion to commit</td>
+       </tr>
+     </tbody>
+   </table>
+
+  To filter or group these metrics in your queries, use `tableId`, `setupId`, `setupName`, `fleetId`, or `fleetName`. To filter or group failed batches by cause, use `errorCategory` or `errorMessage`.
+
+  Even while logs are flowing, some batches can fail, and **Failed batches** shows that number. To find the cause and fix it, refer to [Flink job issues](/docs/logs/federated-logs/troubleshooting#flink-job-issues).
+
+## Monitor WAL health [#monitor-wal-health]
+
+If you enable [WAL](/docs/logs/federated-logs/write-ahead-log), the gateway reports WAL health metrics prefixed `otelcol_icebergexporter_wal_`. To check every gateway pod, run the following query:
+
+```sql
+FROM Metric SELECT
+  max(otelcol_icebergexporter_wal_degraded)                           AS 'Degraded',
+  max(otelcol_icebergexporter_wal_disk_usage_ratio) * 100             AS 'Disk used %',
+  max(otelcol_icebergexporter_wal_pending_segments)                   AS 'Pending segments',
+  max(otelcol_icebergexporter_wal_oldest_pending_segment_age_seconds) AS 'Oldest pending (s)',
+  max(otelcol_icebergexporter_wal_quarantined_segments)               AS 'Quarantined segments',
+  max(otelcol_icebergexporter_wal_shutdown_undrained_segments)        AS 'Undrained at shutdown'
+WHERE clusterName = 'YOUR_CLUSTER_NAME'
+FACET podName SINCE 1 hour ago
+```
+
+To interpret these query results, or to build your own queries and alert conditions, use the following metric definitions and healthy values:
+
+<table>
+  <thead>
+    <tr>
+      <th>Metric</th>
+      <th>Description</th>
+      <th>Values</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>`wal_degraded`</td>
+      <td>Whether WAL failed to open and the gateway fell back to the in-memory buffer</td>
+      <td>
+        <ul>
+          <li>`0`: Healthy</li>
+          <li>`1`: Degraded. WAL is enabled but couldn't open, so durability is off.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`wal_disk_usage_ratio`</td>
+      <td>Fraction of the WAL volume in use</td>
+      <td>
+        <ul>
+          <li>Below `disk_high_watermark`: Healthy</li>
+          <li>At `disk_high_watermark`: The gateway refuses new records with a retryable 503 or UNAVAILABLE.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`wal_pending_segments`</td>
+      <td>Segments on disk waiting to be uploaded to S3</td>
+      <td>
+        <ul>
+          <li>`0` to `1`: Healthy</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`wal_oldest_pending_segment_age_seconds`</td>
+      <td>How long the oldest waiting segment has been on disk</td>
+      <td>
+        <ul>
+          <li>Under about 1 second: Healthy</li>
+          <li>Growing: Uploads to S3 aren't keeping up.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`wal_quarantined_segments`</td>
+      <td>Segments the gateway stopped retrying</td>
+      <td>
+        <ul>
+          <li>`0`: Healthy</li>
+          <li>Above `0`: The records in those segments are still on disk but won't reach S3.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`wal_shutdown_undrained_segments`</td>
+      <td>Segments still on disk when a pod exited</td>
+      <td>
+        <ul>
+          <li>`0`: Healthy</li>
+          <li>Above `0`: The records in those segments are lost.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <td>`append_errors` with `error_type = 'wal_disk_watermark'`</td>
+      <td>Records refused because the disk reached the watermark</td>
+      <td></td>
+    </tr>
+  </tbody>
+</table>
+
+To filter or group these metrics in your queries, use `clusterName`, `podName`, `exporter`, or `service.version`.
+
+If a pod is degraded, refer to [Write-ahead log issues](/docs/logs/federated-logs/troubleshooting#wal-issues) to find the cause and fix it.
+
+## Related articles [#related-articles]
+
+<DocTiles>
+  <DocTile title="Troubleshoot Federated Logs" path="/docs/logs/federated-logs/troubleshooting">
+    Diagnose and resolve setup, operational, Flink job, and write-ahead log issues.
+  </DocTile>
+  <DocTile title="Write-Ahead Log for Federated Logs" path="/docs/logs/federated-logs/write-ahead-log">
+    Add a local disk buffer to your gateway pods so a process crash doesn't lose logs before they reach S3.
+  </DocTile>
+  <DocTile title="Set up and configure Federated Logs" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+    Set up your Federated Logs pipeline, provision AWS resources, and verify data is flowing.
+  </DocTile>
+</DocTiles>
