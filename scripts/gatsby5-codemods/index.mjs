@@ -357,6 +357,39 @@ export const singleDollarMath = (src) => {
     .reduce((text, at) => `${text.slice(0, at)}$${text.slice(at)}`, src);
 };
 
+// Math the translation pipeline escaped as markdown (`R\\_\\{growth}`):
+// MDX 1 dropped the escapes before KaTeX, MDX 2 passes math raw, so KaTeX
+// fails on it. `\\_\\{` is never meant as LaTeX.
+export const mathEscapes = (src) => {
+  const tree = src.includes('\\_\\{') && parse(src);
+  const edits = [];
+  const walk = (node) => {
+    if (node.type === 'math' || node.type === 'inlineMath') {
+      const { start, end } = node.position;
+      if (src.slice(start.offset, end.offset).includes('\\_\\{')) {
+        edits.push([start.offset, end.offset]);
+      }
+    }
+    (node.children || []).forEach(walk);
+  };
+
+  if (!tree) {
+    return src;
+  }
+
+  walk(tree);
+
+  return edits
+    .reverse()
+    .reduce(
+      (text, [from, to]) =>
+        text.slice(0, from) +
+        text.slice(from, to).replace(/\\([_{}])/g, '$1') +
+        text.slice(to),
+      src
+    );
+};
+
 export const FIXES = {
   imageImports,
   dntComments,
@@ -364,6 +397,7 @@ export const FIXES = {
   boldFlanking,
   stepsChildren,
   singleDollarMath,
+  mathEscapes,
 };
 
 export const fixSource = (src) =>

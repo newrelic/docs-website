@@ -25,8 +25,17 @@ const remarkInferTocMeta = require('gatsby-plugin-mdx/dist/remark-infer-toc-meta
 // headings inside <Step> show in the page's table of contents
 const isStep = (node) =>
   node.type === 'mdxJsxFlowElement' && node.name === 'Step';
-const tocWithSteps = (tree, options) =>
-  toc(tree, { ...options, parents: [isStep, 'root'] });
+const tocWithSteps = (tree, options) => {
+  const result = toc(tree, { ...options, parents: [isStep, 'root'] });
+  // `{'<'}` in a heading: keep the string as text (the formatter only reads text)
+  visit(result.map || { children: [] }, 'mdxTextExpression', (node) => {
+    const string = /^\s*(['"])(.*)\1\s*$/.exec(node.value);
+    if (string) {
+      Object.assign(node, { type: 'text', value: string[2] });
+    }
+  });
+  return result;
+};
 
 // The plugin compiles with the classic JSX runtime, whose `import React`
 // becomes `await import("react")` in a function body. Read it from the
