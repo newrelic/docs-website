@@ -9,6 +9,7 @@ import {
   Side,
 } from '@newrelic/gatsby-theme-newrelic';
 import { css } from '@emotion/react';
+import { useMDXComponents } from '@mdx-js/react';
 import cx from 'classnames';
 
 import { DocTile, DocTiles } from './DocTile';
@@ -16,7 +17,7 @@ import DeveloperIcons from './DeveloperIcons';
 import EolPage from './EolPage';
 import FunctionDefinition from './FunctionDefinition';
 import HeaderLink from './HeaderLink';
-import LandingPageHero from './LandingPageHero';
+import LandingPageHero, { HeroContent } from './LandingPageHero';
 import LandingPageTile from './LandingPageTile';
 import LandingPageTileGrid from './LandingPageTileGrid';
 import InlineSignup from './InlineSignup';
@@ -29,7 +30,7 @@ import MDXTechTileGrid from './MDXTechTileGrid';
 import OptionReference from './OptionReference';
 import OtelConfig from './OtelConfig';
 import PropTypes from 'prop-types';
-import React from 'react';
+import React, { useMemo } from 'react';
 import TechTile from './TechTile';
 import UserJourneyControls from './UserJourneyControls';
 import WhatsNextTile from './WhatsNextTile';
@@ -128,7 +129,7 @@ const defaultComponents = {
   ),
   FunctionDefinition,
   HeaderLink,
-  HeroContent: ({ children }) => <>{children}</>,
+  HeroContent,
   LandingPageHero,
   LandingPageTile,
   LandingPageTileGrid,
@@ -158,17 +159,36 @@ const defaultComponents = {
   OtelConfig,
 };
 
+// Runs `Mdx.compiledBody` (gatsby/mdx-fields.js), like MDX 1's MDXRenderer and
+// @mdx-js/mdx's `runSync`, without shipping the MDX compiler. The body reads
+// React (classic JSX runtime) and the components hook from its argument.
+const MDXBody = ({ body }) => {
+  const { default: Content } = useMemo(
+    // eslint-disable-next-line no-new-func
+    () => new Function(body)({ default: React, useMDXComponents }),
+    [body]
+  );
+
+  return <Content />;
+};
+
+MDXBody.propTypes = {
+  body: PropTypes.string.isRequired,
+};
+
 const MDXContainer = ({ body, children, components }) => {
   return (
     <MarkdownContainer>
-      <MDX body={body} components={{ ...defaultComponents, ...components }} />
+      <MDX components={{ ...defaultComponents, ...components }}>
+        {body && <MDXBody body={body} />}
+      </MDX>
       {children}
     </MarkdownContainer>
   );
 };
 
 MDXContainer.propTypes = {
-  body: PropTypes.node,
+  body: PropTypes.string,
   components: PropTypes.object,
   children: PropTypes.node,
 };

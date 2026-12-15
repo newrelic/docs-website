@@ -2,12 +2,14 @@ import React, { Children } from 'react';
 import PropTypes from 'prop-types';
 import { css } from '@emotion/react';
 
+export const HeroContent = ({ children }) => <>{children}</>;
+
 const LandingPageHero = ({ children }) => {
   children = Children.toArray(children);
 
   const content = children[0];
 
-  if (content.props.mdxType !== 'HeroContent') {
+  if (content?.type !== HeroContent) {
     throw new Error(
       'The first child to `LandingPageHero` must be `HeroContent`'
     );

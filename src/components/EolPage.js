@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { format, isAfter, isSameDay, parseISO } from 'date-fns';
 import { ja, ko, es, ptBR, fr } from 'date-fns/locale';
 import { useStaticQuery, graphql } from 'gatsby';
@@ -8,15 +8,22 @@ import getEOLDate from '../utils/getEOLDate.js';
 
 const releaseNotesQuery = graphql`
   query {
+    site {
+      buildTime
+    }
     allMdx(
       filter: {
-        fileAbsolutePath: {
-          regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+        internal: {
+          contentFilePath: {
+            regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+          }
         }
       }
     ) {
       nodes {
-        fileAbsolutePath
+        internal {
+          contentFilePath
+        }
         frontmatter {
           releaseDate
           eolDate
@@ -28,9 +35,12 @@ const releaseNotesQuery = graphql`
 `;
 
 const EolPage = ({ agent, locale = 'en' }) => {
-  const { allMdx } = useStaticQuery(releaseNotesQuery);
+  const { site, allMdx } = useStaticQuery(releaseNotesQuery);
+  // filter by build time while hydrating so the rows match the server HTML
+  const [now, setNow] = useState(() => new Date(site.buildTime));
+  useEffect(() => setNow(new Date()), []);
   const releaseNotes = allMdx.nodes
-    .filter((note) => getAgentName(note.fileAbsolutePath) === agent)
+    .filter((note) => getAgentName(note.internal.contentFilePath) === agent)
     .map((note) => ({
       date: parseISO(note.frontmatter.releaseDate),
       eolDate: parseISO(
@@ -72,7 +82,7 @@ const EolPage = ({ agent, locale = 'en' }) => {
   };
 
   const isSupportedVersion = (eolDate) => {
-    return isAfter(eolDate, new Date());
+    return isAfter(eolDate, now);
   };
 
   const table = releaseNotes

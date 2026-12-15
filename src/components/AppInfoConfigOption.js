@@ -14,7 +14,7 @@ const AppInfoConfigOption = ({
     (select) => select.optionType === optionType
   );
 
-  const { body } = mdx;
+  const { compiledBody: body } = mdx;
   return (
     <div>
       <TileSelect

@@ -18,7 +18,8 @@ const TileIcon = ({ className, icon }) => {
     );
   }
 
-  if (isValidElement(icon) && icon.props?.mdxType === 'img') {
+  // an `icon={<img … />}` element from MDX, rendered through MDXContainer's `img`
+  if (isValidElement(icon)) {
     return (
       <span
         className={className}

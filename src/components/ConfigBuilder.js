@@ -17,7 +17,7 @@ const ConfigBuilder = ({
   configTransform,
 }) => {
   const [state, setState] = useState([...inputOptions]);
-  const { body } = tipMdx;
+  const { compiledBody: body } = tipMdx;
 
   const handleChange = (value, idx, name) => {
     setState([

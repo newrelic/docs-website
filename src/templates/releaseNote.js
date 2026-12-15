@@ -14,7 +14,7 @@ import { getTitle } from '../utils/releaseNotes';
 const ReleaseNoteTemplate = ({ data, location, pageContext }) => {
   const {
     mdx: {
-      body,
+      compiledBody,
       frontmatter,
       frontmatter: { downloadLink, releaseDate, metaDescription },
     },
@@ -102,7 +102,7 @@ const ReleaseNoteTemplate = ({ data, location, pageContext }) => {
           }
         `}
       >
-        <MDXContainer body={body} />
+        <MDXContainer body={compiledBody} />
       </Layout.Content>
     </ErrorBoundary>
   );
@@ -117,7 +117,7 @@ ReleaseNoteTemplate.propTypes = {
 export const pageQuery = graphql`
   query($slug: String!) {
     mdx(fields: { slug: { eq: $slug } }) {
-      body
+      compiledBody
       frontmatter {
         subject
         version
