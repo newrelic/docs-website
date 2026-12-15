@@ -457,10 +457,15 @@ const listItemEdits = (src) => {
 
   // MDX 1: line a block starts on -> line of the item holding it
   const owner1 = new Map();
+  // blocks by line range, for a line MDX 1 read as a paragraph's lazy line
+  const spans1 = [];
   const walk1 = (node, item) => {
     const line = node.position && node.position.start.line;
     if (LIST_BLOCKS.has(node.type) && !owner1.has(line)) {
       owner1.set(line, { item, list: node.type === 'list' });
+    }
+    if (node.type === 'paragraph') {
+      spans1.push({ ...node.position, item });
     }
     const next = node.type === 'listItem' ? line : item;
     (node.children || []).forEach((child) => walk1(child, next));
@@ -512,7 +517,15 @@ const listItemEdits = (src) => {
   const walk = (node, item, top) => {
     const { start, end } = node.position || {};
     // (a list in one parse can be more items of an earlier list in the other)
-    const block1 = start && owner1.get(start.line);
+    const lazy =
+      start &&
+      node.type !== 'list' &&
+      spans1.find(
+        (span) => span.start.line < start.line && span.end.line >= start.line
+      );
+    const block1 =
+      start &&
+      (owner1.get(start.line) || (lazy && { item: lazy.item, list: false }));
     const want =
       block1 && block1.list === (node.type === 'list')
         ? block1.item
