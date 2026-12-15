@@ -4,14 +4,14 @@ import { createRequire } from 'module';
 import { createProcessor } from '@mdx-js/mdx';
 
 const require = createRequire(import.meta.url);
-const { remarkPlugins } = require('../../gatsby/mdx-options');
+const { remarkPlugins, rehypePlugins } = require('../../gatsby/mdx-options');
 
 // hast with JSX elements printed as tags
-const html = (src) => {
+const html = (src, newlines = false) => {
   let hast;
   const processor = createProcessor({
     remarkPlugins,
-    rehypePlugins: [() => (tree) => void (hast = tree)],
+    rehypePlugins: [...rehypePlugins, () => (tree) => void (hast = tree)],
   });
   processor.runSync(processor.parse(src), src);
   const print = (node) =>
@@ -24,7 +24,7 @@ const html = (src) => {
           .join('')}>${(node.children || []).map(print).join('')}</${
           node.tagName || node.name
         }>`;
-  return print(hast).replace(/\n/g, '');
+  return newlines ? print(hast) : print(hast).replace(/\n/g, '');
 };
 
 test('a JSX line right after a text line shares its paragraph', () => {
@@ -40,6 +40,13 @@ test('a JSX line right after a text line shares its paragraph', () => {
   assert.is(
     html('Text.\n\n<OptionReference>\n  A.B,\n</OptionReference>\n'),
     '<p>Text.</p><OptionReference><p>A.B,</p></OptionReference>'
+  );
+});
+
+test('a hard break takes its line ending, as in MDX 1', () => {
+  assert.is(
+    html('Icon.\n<OptionReference>\n  A,  \n  B,\n</OptionReference>\n', true),
+    '<div data-mdx1-p>Icon.\n<OptionReference>A,<br></br>B,</OptionReference></div>'
   );
 });
 
