@@ -64,7 +64,10 @@ const deserializeAttributeValue = (state, node, processor) => {
   }
 
   if (node.type === 'element') {
+    // JSX in an attribute is JavaScript, not markdown (see InlineCode)
+    state.inAttribute = true;
     const tree = deserializeComponent(state, node);
+    state.inAttribute = false;
     const transformedTree = processor.runSync(tree);
 
     return mdxJsxAttributeValueExpression(processor.stringify(transformedTree));

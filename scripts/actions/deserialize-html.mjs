@@ -16,6 +16,7 @@ import { decode as htmlDecode } from 'html-entities';
 import handlers from './utils/handlers.mjs';
 import { configuration } from './configuration.js';
 import remarkGfm from 'remark-gfm';
+import { canOpen, canClose } from './utils/strong-flanking.mjs';
 
 /**
  * Deserialize a node from the HTML AST into a node for the MDX AST.
@@ -119,6 +120,60 @@ const inlineCodeAttribute = () => (tree) => {
   });
 };
 
+// Bold the vendor returns as `<strong>Alerts </strong>` or
+// `<strong>有効：</strong>これは` would be written as `**…**` that MDX 2 can't
+// open or close (see strong-flanking.mjs). Move edge spaces out of the bold;
+// if it still can't flank, write it as JSX `<strong>`.
+const edgeChar = (node, atEnd) => {
+  if (!node) {
+    return undefined;
+  }
+  // links, code and JSX start and end with punctuation when written out
+  return node.type === 'text' ? node.value.at(atEnd ? -1 : 0) : '>';
+};
+
+const strongFlanking = () => (tree) => {
+  const found = [];
+  visit(tree, 'strong', (node, _, parent) => found.push([node, parent]));
+
+  found.forEach(([node, parent]) => {
+    const first = node.children[0];
+    const last = node.children[node.children.length - 1];
+    const leading = first?.type === 'text' && first.value.match(/^\s+/);
+    const trailing = last?.type === 'text' && last.value.match(/\s+$/);
+
+    if (trailing && last.value.trim()) {
+      last.value = last.value.trimEnd();
+      parent.children.splice(
+        parent.children.indexOf(node) + 1,
+        0,
+        u('text', trailing[0])
+      );
+    }
+    if (leading && first.value.trim()) {
+      first.value = first.value.trimStart();
+      parent.children.splice(
+        parent.children.indexOf(node),
+        0,
+        u('text', leading[0])
+      );
+    }
+
+    const index = parent.children.indexOf(node);
+    const flanks =
+      canOpen(edgeChar(parent.children[index - 1], true), edgeChar(first)) &&
+      canClose(edgeChar(last, true), edgeChar(parent.children[index + 1]));
+
+    if (!flanks) {
+      Object.assign(node, {
+        type: 'mdxJsxTextElement',
+        name: 'strong',
+        attributes: [],
+      });
+    }
+  });
+};
+
 // remark-mdx indents the children of block-level JSX by two spaces per level.
 // The MDX parser the site builds with misreads some of that output: an ordered
 // list nested in a component, followed by a component holding a bullet list,
@@ -191,6 +246,7 @@ const processor = unified()
   // remark-mdx must come before remark-stringify, because it adds handlers
   // for MDX nodes like `mdxJsxTextElement` and otherwise, remark-stringfy
   // won't know how to stringify those nodes.
+  .use(strongFlanking)
   .use(remarkGfm)
   .use(remarkMdx)
   // Note: htmlCommentsToJsxComments removed - let HTML comments stay as HTML
@@ -220,8 +276,6 @@ const processor = unified()
         // via the `unsafe` option, but not replacing the existing rules.
         // so we have to hack it out with a saw.
 
-
-        
         // as we have encoded the text nodes in the stringify as the workaround to handle unsafe characters.
         // in this processor, we are using `htmlEncode` to encode the text nodes.
         // however, we have found some nodes which are already encoded int rehype2remark
