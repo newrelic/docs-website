@@ -37,6 +37,11 @@ test('a JSX line right after a text line shares its paragraph', () => {
     html('Watch this:\n<Video id="x"/>\n'),
     '<div data-mdx1-p>Watch this:<Video id></Video></div>'
   );
+  // an inline one keeps the <p>
+  assert.is(
+    html('Log table:\n<img src="x" />\n'),
+    '<p>Log table:<img src></img></p>'
+  );
   // and nothing in it gets a <p> of its own
   assert.is(
     html('Pick one:\n<ul>\n  <li>**A**: a.</li>\n</ul>\n'),

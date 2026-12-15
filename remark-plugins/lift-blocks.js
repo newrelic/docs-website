@@ -31,11 +31,26 @@ const BLOCKS = new Set([
 const LISTS = new Set(['ul', 'ol']);
 
 const isJsx = (node) => node.type === 'mdxJsxTextElement';
-// or any element MDX 2 read as its own block but MDX 1 as part of a text line
-// (see unwrap-jsx-lines)
+// Elements MDX 2 read as their own block but MDX 1 as part of a text line
+// (see unwrap-jsx-lines) count as blocks too, unless they're inline.
+const INLINE = new Set([
+  'a',
+  'br',
+  'code',
+  'em',
+  'img',
+  'span',
+  'strong',
+  'DNT',
+  'Icon',
+  'InlineCode',
+  'InlinePopover',
+  'Link',
+]);
 const isBlock = (node) =>
   isJsx(node) &&
-  (BLOCKS.has(node.name) || Boolean(node.data && node.data.mdx1Inline));
+  (BLOCKS.has(node.name) ||
+    Boolean(node.data && node.data.mdx1Inline && !INLINE.has(node.name)));
 const isItem = (node) => isJsx(node) && node.name === 'li';
 // a line break left between items (`<li>…</li>  ` + newline)
 const isBlank = (node) =>
