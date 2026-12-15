@@ -30,6 +30,14 @@ exports.onCreateWebpackConfig = ({ actions }) => {
       },
       alias: {
         images: path.resolve(__dirname, 'static/images/'),
+        // react-live's buble loads Unicode tables with a dynamic require, so
+        // webpack bundled every table of both copies (buble's 9.x and the
+        // hoisted 10.x Babel uses): ~230 KB more than Gatsby 4. Bundle buble's.
+        'regenerate-unicode-properties': path.dirname(
+          require.resolve('regenerate-unicode-properties/package.json', {
+            paths: [path.dirname(require.resolve('buble/package.json'))],
+          })
+        ),
       },
     },
   });
