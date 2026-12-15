@@ -12,6 +12,7 @@ const BLOCKS = new Set([
   'h4',
   'h5',
   'h6',
+  'li',
   'ol',
   'p',
   'pre',
@@ -27,7 +28,9 @@ const BLOCKS = new Set([
 
 const isBlock = (node) =>
   node.type === 'mdxJsxTextElement' && BLOCKS.has(node.name);
-const isBlank = (node) => node.type === 'text' && !node.value.trim();
+// a line break left between lifted blocks (`<li>…</li>  ` + newline)
+const isBlank = (node) =>
+  node.type === 'break' || (node.type === 'text' && !node.value.trim());
 
 const split = (paragraph) => {
   const result = [];

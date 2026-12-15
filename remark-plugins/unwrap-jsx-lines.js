@@ -32,9 +32,24 @@ const NO_P = new Set([
   'ol',
 ]);
 
+// these can only hold inline content
+const INLINE_ONLY = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
 const isBlank = (node) => node.type === 'text' && !node.value.trim();
 
+// `<p>\n**text**\n</p>`: MDX 2 gives the <p> a paragraph of its own
+const unwrapOwnParagraph = (element) => {
+  const [only] = element.children;
+  if (element.children.length === 1 && only.type === 'paragraph') {
+    element.children = only.children;
+  }
+};
+
 const restore = (element) => {
+  if (INLINE_ONLY.has(element.name)) {
+    return;
+  }
+
   const content = element.children.filter((node) => !isBlank(node));
 
   if (!content.length || !content.every((node) => PHRASING.has(node.type))) {
@@ -79,6 +94,10 @@ const continuesParagraph = (node, previous) =>
 
 const walk = (node) => {
   (node.children || []).forEach((child, index, siblings) => {
+    if (child.type === 'mdxJsxFlowElement' && INLINE_ONLY.has(child.name)) {
+      unwrapOwnParagraph(child);
+    }
+
     if (continuesParagraph(child, siblings[index - 1])) {
       return;
     }
