@@ -470,6 +470,11 @@ const dispatchFlow = (node) => {
  * equivalent.
  */
 const dispatchText = (node) => {
+  // JSX bold (`<strong>有効：</strong>これは`, where `**` can't close)
+  if (node.name === 'strong' || node.name === 'b') {
+    return { type: 'strong', children: node.children };
+  }
+
   if (node.name === 'InlineCode') {
     return { type: 'inlineCode', value: toString(node) };
   }

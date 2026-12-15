@@ -5,6 +5,7 @@ const RSS = require('rss');
 const format = require('date-fns/format');
 const unified = require('unified');
 const toHast = require('mdast-util-to-hast');
+const all = require('mdast-util-to-hast/lib/all');
 const html = require('rehype-stringify');
 const removeImports = require('remark-mdx-remove-imports');
 const removeExports = require('remark-mdx-remove-exports');
@@ -91,6 +92,9 @@ const releaseNotesQuery = async (graphql) => {
   return data;
 };
 
+// JSX bold in content (`<strong>Changed:</strong>Upgrade`, where `**` can't close)
+const BOLD = new Set(['strong', 'b']);
+
 // converts graphQL response (node) into a consumable format for RSS
 const getFeedItem = (node, siteMetadata, imageHashMap) => {
   const {
@@ -115,6 +119,9 @@ const getFeedItem = (node, siteMetadata, imageHashMap) => {
       handlers: {
         image: (h, node, parent) =>
           handlers.image(h, node, parent, imageHashMap),
+        // other JSX stays a div, as before
+        mdxSpanElement: (h, node) =>
+          h(node, BOLD.has(node.name) ? node.name : 'div', {}, all(h, node)),
       },
     })
   );
