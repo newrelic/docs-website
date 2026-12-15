@@ -257,6 +257,7 @@ exports.createSchemaCustomization = (
   }
   type Frontmatter {
     isFeatured: Boolean
+    hideTOC: Boolean
     translationType: String
     eolDate: String
     downloadLink: String
