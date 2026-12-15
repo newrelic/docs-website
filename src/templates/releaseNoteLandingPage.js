@@ -154,6 +154,8 @@ const ReleaseNoteLandingPage = ({ data, pageContext, location }) => {
                   <div
                     css={css`
                       margin-bottom: 0;
+                      /* the global <p> line height this <p> gave the notes in Gatsby 4 */
+                      line-height: 1.969rem;
                     `}
                   >
                     <MDXContainer body={post.compiledBody} />
