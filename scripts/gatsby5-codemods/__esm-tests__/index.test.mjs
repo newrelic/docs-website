@@ -45,9 +45,19 @@ test('bold MDX 2 shows as asterisks is fixed, valid bold is not', () => {
   expect(boldFlanking('* **有効な保持期間：**これは')).toEqual(
     '* <strong>有効な保持期間：</strong>これは'
   );
-  // MDX 2 already bolds all of it, so leave it
+  // MDX 2 nests the runs (bold in bold); MDX 1 read two bold runs
   expect(boldFlanking('* **TimeTrace.**str** recursion**')).toEqual(
-    '* **TimeTrace.**str** recursion**'
+    '* <strong>TimeTrace.</strong>str **recursion**'
+  );
+  // MDX 1 also bolded a space after the opening `**`
+  expect(boldFlanking('Open the ** Trace details tab** now.')).toEqual(
+    'Open the **Trace details tab** now.'
+  );
+  expect(boldFlanking('* **増加する****割合**。')).toEqual(
+    '* **増加する割合**。'
+  );
+  expect(boldFlanking('**Data + Core Compute ***')).toEqual(
+    '<strong>Data + Core Compute *</strong>'
   );
   expect(boldFlanking('**ok** and `**code**`')).toEqual(
     '**ok** and `**code**`'

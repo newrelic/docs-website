@@ -36,13 +36,22 @@ const isComment = (node) =>
 const literalBoldLines = (src) => {
   const tree = parse(src);
   const lines = new Set();
-  const walk = (node) => {
-    if (node.type === 'text' && node.value.includes('**')) {
-      for (let l = node.position.start.line; l <= node.position.end.line; l++) {
-        lines.add(l);
-      }
+  const mark = ({ position: { start, end } }) => {
+    for (let l = start.line; l <= end.line; l++) {
+      lines.add(l);
     }
-    (node.children || []).forEach(walk);
+  };
+  // literal asterisks, or bold paired across another run (bold in bold)
+  const walk = (node, inStrong) => {
+    if (node.type === 'text' && node.value.includes('**')) {
+      mark(node);
+    }
+    if (node.type === 'strong' && inStrong) {
+      mark(node);
+    }
+    (node.children || []).forEach((child) =>
+      walk(child, inStrong || node.type === 'strong')
+    );
   };
 
   if (!tree) {
@@ -157,6 +166,8 @@ export const inlineCodeLines = (src) =>
 const isWs = (char) => !char || /\s/u.test(char);
 
 // `**` runs on a line, outside inline code and not escaped or part of `***`
+// `**` runs on a line, outside inline code and not escaped. A `***` closing a
+// bold (`**Data + Core ***`) counts as `*` + `**`, which MDX 1 read it as.
 const strongRuns = (line) => {
   const runs = [];
   const re = /(`+)[\s\S]*?\1|\\.|\*+/g;
@@ -164,7 +175,9 @@ const strongRuns = (line) => {
 
   while ((match = re.exec(line))) {
     if (match[0] === '**') {
-      runs.push(match.index);
+      runs.push({ at: match.index });
+    } else if (match[0] === '***' && runs.length % 2) {
+      runs.push({ at: match.index + 1, merged: true });
     }
   }
 
@@ -175,6 +188,8 @@ const boldFlankingLines = (src) =>
   mapOutsideFences(src, (text) =>
     text
       .split('\n')
+      // `**a****b**`: two bold runs MDX 1 read separately; one run reads the same
+      .map((line) => line.replace(/(?<=[^\s*>])\*{4}(?=[^\s*<])/g, ''))
       .map((line) => {
         const runs = strongRuns(line);
         // an odd count means bold spanning lines; leave those alone
@@ -186,25 +201,32 @@ const boldFlankingLines = (src) =>
         let last = 0;
 
         for (let i = 0; i + 1 < runs.length; i += 2) {
-          const open = runs[i];
-          const close = runs[i + 1];
+          const open = runs[i].at;
+          const close = runs[i + 1].at;
           const body = line.slice(open + 2, close);
           const before = line[open - 1];
           const after = line[close + 2];
+          const core = body.trim();
 
           if (
-            isWs(body[0]) ||
-            (canOpen(before, body[0]) && canClose(body[body.length - 1], after))
+            !core ||
+            (!runs[i + 1].merged &&
+              canOpen(before, body[0]) &&
+              canClose(body[body.length - 1], after))
           ) {
             continue;
           }
 
-          const trimmed = body.trimEnd();
-          const space = body.slice(trimmed.length);
+          // MDX 1 bolded `** x **` too; move the spaces out
+          const lead = body.slice(0, body.indexOf(core));
+          const trail = body.slice(lead.length + core.length);
           const replacement =
-            canOpen(before, trimmed[0]) &&
-            canClose(trimmed[trimmed.length - 1], space ? ' ' : after)
-              ? `**${trimmed}**${space}`
+            !runs[i + 1].merged &&
+            canOpen(lead ? ' ' : before, core[0]) &&
+            canClose(core[core.length - 1], trail ? ' ' : after)
+              ? `${isWs(before) ? '' : lead}**${core}**${
+                  isWs(after) ? '' : trail
+                }`
               : `<strong>${body}</strong>`;
 
           out += line.slice(last, open) + replacement;
@@ -305,7 +327,8 @@ const singleDollarParser = createProcessor({
     require('remark-math').default,
   ],
 });
-const LATEX = /_\{|\^\{|\\[a-zA-Z]/;
+// `_{`, `^{` or a command; translations escape them (`R\_\{growth}`)
+const LATEX = /_\\?\{|\^\\?\{|\\[a-zA-Z]/;
 
 export const singleDollarMath = (src) => {
   const tree = LATEX.test(src) && parse(src, singleDollarParser);

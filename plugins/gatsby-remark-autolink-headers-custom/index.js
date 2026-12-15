@@ -69,7 +69,7 @@ module.exports = (
       // This regex matches to preceding spaces and #custom-id or [#custom-id]
       // (MDX 2 keeps the brackets as text) at the end of a string.
       // Also, checks the text of node won't be empty after the removal of {#custom-id}.
-      const match = /^(.*?)\s*(?:\[#([^\]]+)\]|#([\w-]+))$/.exec(
+      const match = /^(.*?)\s*(?:\[#([\w-]+)\]|#([\w-]+))$/.exec(
         toString(last)
       );
       if (match && (match[1] || node.children.length > 1)) {
@@ -97,6 +97,7 @@ module.exports = (
     if (icon !== false) {
       patch(data.hProperties, `style`, `position:relative;`);
       const label = id.split(`-`).join(` `);
+      node.children.push({ type: 'text', value: ' ' });
       node.children.push({
         type: 'mdxJsxTextElement',
         name: 'HeaderLink',
