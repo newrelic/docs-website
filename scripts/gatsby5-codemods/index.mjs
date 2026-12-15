@@ -417,6 +417,203 @@ export const mathEscapes = (src) => {
     );
 };
 
+// MDX 1 (next.8, legacy remark-parse) continued a list item with any
+// following line that starts with a space, so text, code and components
+// indented under a list (in a <Step>, <Collapser> …) showed inside its last
+// item. MDX 2 only keeps what's indented to the item's content. Indent those
+// blocks to their item, using MDX 1's own parse to find them; repeat until
+// both agree (an indented block can bring the next one along).
+const mdx1Parser = require('unified')()
+  .use(require('remark-parse'))
+  .use(require('remark-mdx'))
+  .use(require('remark-mdxjs'));
+const LIST_BLOCKS = new Set([
+  'blockquote',
+  'code',
+  'heading',
+  'jsx',
+  'list',
+  'math',
+  'mdxBlockElement',
+  'mdxBlockExpression',
+  'mdxFlowExpression',
+  'mdxJsxFlowElement',
+  'paragraph',
+  'table',
+  'thematicBreak',
+]);
+
+const listItemEdits = (src) => {
+  const tree = parse(src);
+  let tree1;
+  try {
+    tree1 = mdx1Parser.parse(src);
+  } catch {
+    return [];
+  }
+  if (!tree) {
+    return [];
+  }
+
+  // MDX 1: line a block starts on -> line of the item holding it
+  const owner1 = new Map();
+  const walk1 = (node, item) => {
+    const line = node.position && node.position.start.line;
+    if (LIST_BLOCKS.has(node.type) && !owner1.has(line)) {
+      owner1.set(line, { item, list: node.type === 'list' });
+    }
+    const next = node.type === 'listItem' ? line : item;
+    (node.children || []).forEach((child) => walk1(child, next));
+  };
+  walk1(tree1, null);
+
+  const lines = src.split('\n');
+  const indent = (line) => lines[line - 1].match(/^[ \t]*/)[0].length;
+  const items = new Map();
+  // multi-line template literals: indenting them would change their text
+  const literals = [];
+  const findLiterals = (js) => {
+    if (js && typeof js === 'object') {
+      if (
+        js.type === 'TemplateLiteral' &&
+        js.loc.start.line < js.loc.end.line
+      ) {
+        literals.push(js.loc);
+      }
+      Object.values(js).forEach(findLiterals);
+    }
+  };
+  const index = (node) => {
+    if (node.type === 'listItem') {
+      items.set(node.position.start.line, node);
+    }
+    if (node.data && node.data.estree) {
+      findLiterals(node.data.estree.body);
+    }
+    (node.attributes || []).forEach((attribute) =>
+      index(attribute.value || {})
+    );
+    (node.children || []).forEach(index);
+  };
+  index(tree);
+  const hasLiteral = (from, to) =>
+    literals.some(({ start, end }) => start.line <= to && end.line >= from);
+
+  const contentColumn = (item) => {
+    const [first] = item.children;
+    return first && first.position.start.line === item.position.start.line
+      ? first.position.start.column - 1
+      : null;
+  };
+
+  const edits = [];
+  // top: the outermost list the node is in (MDX 1 ended a list at two blank
+  // lines, so what follows them goes back to that list's column)
+  const walk = (node, item, top) => {
+    const { start, end } = node.position || {};
+    // (a list in one parse can be more items of an earlier list in the other)
+    const block1 = start && owner1.get(start.line);
+    const want =
+      block1 && block1.list === (node.type === 'list')
+        ? block1.item
+        : undefined;
+    const column =
+      want === null
+        ? top && top.position.start.column - 1
+        : want && items.has(want) && contentColumn(items.get(want));
+    if (
+      LIST_BLOCKS.has(node.type) &&
+      want !== undefined &&
+      want !== item &&
+      typeof column === 'number' &&
+      start.column - 1 === indent(start.line) &&
+      column !== indent(start.line) &&
+      !hasLiteral(start.line, end.line)
+    ) {
+      // a closing tag right after it would now join the item: unindent it
+      let after = end.line;
+      while (after < lines.length && !lines[after].trim()) {
+        after++;
+      }
+      const closer =
+        column > indent(start.line) &&
+        /^\s*<\//.test(lines[after] || '') &&
+        indent(after + 1) >= column;
+      edits.push({
+        from: start.line,
+        to: end.line,
+        shift: column - indent(start.line),
+        closer: closer && { line: after + 1, indent: indent(start.line) },
+      });
+      return;
+    }
+    const next = node.type === 'listItem' ? start.line : item;
+    (node.children || []).forEach((child) =>
+      walk(child, next, top || (node.type === 'list' ? node : null))
+    );
+  };
+  walk(tree, null, null);
+
+  return edits;
+};
+
+const indentBlocks = (text, edits) => {
+  const lines = text.split('\n');
+  edits.forEach(({ from, to, shift, closer }) => {
+    if (closer) {
+      lines[closer.line - 1] =
+        ' '.repeat(closer.indent) + lines[closer.line - 1].trimStart();
+    }
+    const target = lines[from - 1].match(/^ */)[0].length + shift;
+    for (let l = from; l <= to; l++) {
+      const [space] = lines[l - 1].match(/^[ \t]*/);
+      // lines less indented than the block's first (a closing tag, code)
+      // still have to reach the item
+      if (lines[l - 1].trim() && !space.includes('\t')) {
+        lines[l - 1] =
+          ' '.repeat(Math.max(space.length + shift, target)) +
+          lines[l - 1].slice(space.length);
+      } else if (lines[l - 1].trim()) {
+        lines[l - 1] =
+          shift > 0
+            ? ' '.repeat(shift) + lines[l - 1]
+            : lines[l - 1].replace(new RegExp(`^ {0,${-shift}}`), '');
+      }
+    }
+  });
+  return lines.join('\n');
+};
+
+export const listItemContent = (src) => {
+  if (!/^[ \t]*([*+-]|\d+[.)])[ \t]/m.test(src)) {
+    return src;
+  }
+
+  let text = src;
+  // blocks whose move breaks the file (a closing tag would join the item)
+  const rejected = new Set();
+  for (let round = 0; round < 20; round++) {
+    const edits = listItemEdits(text).filter(({ from }) => !rejected.has(from));
+    let next = indentBlocks(text, edits);
+    if (!parse(next)) {
+      next = edits.reduce((done, edit) => {
+        const tried = indentBlocks(done, [edit]);
+        if (parse(tried)) {
+          return tried;
+        }
+        rejected.add(edit.from);
+        return done;
+      }, text);
+    }
+    if (next === text) {
+      break;
+    }
+    text = next;
+  }
+
+  return text;
+};
+
 export const FIXES = {
   imageImports,
   dntComments,
@@ -425,6 +622,7 @@ export const FIXES = {
   stepsChildren,
   singleDollarMath,
   mathEscapes,
+  listItemContent,
 };
 
 export const fixSource = (src) =>

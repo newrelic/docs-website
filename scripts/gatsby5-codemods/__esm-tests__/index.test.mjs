@@ -7,6 +7,7 @@ import {
   fixSource,
   imageImports,
   inlineCodeLines,
+  listItemContent,
   singleDollarMath,
   stepsChildren,
 } from '../index.mjs';
@@ -86,6 +87,30 @@ test('single-dollar LaTeX becomes double-dollar, prices stay text', () => {
   expect(singleDollarMath('* $C_{est}$ = cores, costs $0.40 or $106')).toEqual(
     '* $$C_{est}$$ = cores, costs $0.40 or $106'
   );
+});
+
+test('blocks MDX 1 showed in a list item are indented to it', () => {
+  expect(
+    listItemContent(
+      '<Step>\n  * a\n  * b\n\n  Text.\n\n  <Img\n    src="x"\n  />\n</Step>\n'
+    )
+  ).toEqual(
+    '<Step>\n  * a\n  * b\n\n    Text.\n\n    <Img\n      src="x"\n    />\n</Step>\n'
+  );
+  // an under-indented code block no longer restarts the numbering
+  expect(listItemContent('1. a\n\n  ```\n  x\n  ```\n\n2. b\n')).toEqual(
+    '1. a\n\n   ```\n   x\n   ```\n\n2. b\n'
+  );
+  // multi-line template literals are left alone (indenting changes their text)
+  const literal = '<C>\n  * a\n\n  <T code={`\nx\n`} />\n</C>\n';
+  expect(listItemContent(literal)).toEqual(literal);
+  expect(listItemContent('* a\n\nText.\n')).toEqual('* a\n\nText.\n');
+  // a closing tag that would join the item is unindented
+  expect(
+    listItemContent('<Step>\n1. a\n\n  ```\n  x\n  ```\n    </Step>\n')
+  ).toEqual('<Step>\n1. a\n\n   ```\n   x\n   ```\n  </Step>\n');
+  // after two blank lines MDX 1 had ended the list
+  expect(listItemContent('* a\n\n\n  Text.\n')).toEqual('* a\n\n\nText.\n');
 });
 
 test('fixes are idempotent', () => {
