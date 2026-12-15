@@ -142,8 +142,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/src/install/${source.agentName.toLowerCase()}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/src/install/${source.agentName.toLowerCase()}/`,
+                  },
                 },
               },
             },
@@ -187,8 +189,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/${filePath}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/${filePath}/`,
+                  },
                 },
               },
             },
@@ -204,8 +208,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/${filePath}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/${filePath}/`,
+                  },
                 },
               },
             },
@@ -234,4 +240,4 @@ const mapStepToMdx = (step, files) => {
 };
 
 const findMdxFile = (filePath, files) =>
-  files.find(({ fileAbsolutePath }) => fileAbsolutePath.includes(filePath));
+  files.find(({ internal }) => internal.contentFilePath.includes(filePath));

@@ -32,7 +32,9 @@ const releaseNotesQuery = async (graphql) => {
       }
       landingPages: allMdx(
         filter: {
-          fileAbsolutePath: { regex: "/docs/release-notes/.*/index.mdx$/" }
+          internal: {
+            contentFilePath: { regex: "/docs/release-notes/.*/index.mdx$/" }
+          }
         }
       ) {
         nodes {
@@ -46,19 +48,23 @@ const releaseNotesQuery = async (graphql) => {
       }
       allMdx(
         filter: {
-          fileAbsolutePath: {
-            regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+          internal: {
+            contentFilePath: {
+              regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+            }
           }
         }
       ) {
-        group(field: frontmatter___subject) {
+        group(field: { frontmatter: { subject: SELECT } }) {
           nodes {
             frontmatter {
               subject
               version
               releaseDate
             }
-            slug
+            fields {
+              slug
+            }
             id
             mdxAST
           }
@@ -87,7 +93,11 @@ const releaseNotesQuery = async (graphql) => {
 
 // converts graphQL response (node) into a consumable format for RSS
 const getFeedItem = (node, siteMetadata, imageHashMap) => {
-  const { frontmatter, slug, mdxAST } = node;
+  const {
+    frontmatter,
+    fields: { slug },
+    mdxAST,
+  } = node;
   const { releaseDate, subject, version } = frontmatter;
 
   const baseUrl = 'https://docs.newrelic.com';

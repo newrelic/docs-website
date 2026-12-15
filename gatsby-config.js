@@ -157,17 +157,7 @@ module.exports = {
     {
       resolve: 'gatsby-plugin-mdx',
       options: {
-        // Include our patch for handling indented code blocks to ensure the
-        // fence does not get rendered as part of the block. There is an open
-        // issue in the MDX project about this:
-        // https://github.com/mdx-js/mdx/issues/1283
-        //
-        // If this is addressed in MDX v2, we can safely remove this.
-        remarkPlugins: [require('remark-math')],
-        rehypePlugins: [
-          require('rehype-katex'),
-          [require('./rehype-plugins/gatsby-inline-images'), { spacing: '0.5rem' }],
-        ],
+        mdxOptions: require('./gatsby/mdx-options'),
         gatsbyRemarkPlugins: [
           {
             resolve: 'gatsby-remark-images',
@@ -208,11 +198,6 @@ module.exports = {
             options: {
               maxWidth: 1200,
             },
-          },
-          {
-            resolve: require.resolve(
-              './plugins/gatsby-remark-mdx-v2-fenced-code-blocks'
-            ),
           },
           {
             resolve: require.resolve(
