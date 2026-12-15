@@ -26,7 +26,15 @@ const remarkInferTocMeta = require('gatsby-plugin-mdx/dist/remark-infer-toc-meta
 const isStep = (node) =>
   node.type === 'mdxJsxFlowElement' && node.name === 'Step';
 const tocWithSteps = (tree, options) => {
-  const result = toc(tree, { ...options, parents: [isStep, 'root'] });
+  // gatsby-plugin-mdx 3 gave a bare `## ` no entry (a heading holding only
+  // JSX still gets an empty one, as it did there)
+  const headed = {
+    ...tree,
+    children: tree.children.filter(
+      (node) => node.type !== 'heading' || node.children.length
+    ),
+  };
+  const result = toc(headed, { ...options, parents: [isStep, 'root'] });
   // `{'<'}` in a heading: keep the string as text (the formatter only reads text)
   visit(result.map || { children: [] }, 'mdxTextExpression', (node) => {
     const string = /^\s*(['"])(.*)\1\s*$/.exec(node.value);
