@@ -21,7 +21,16 @@ const PHRASING = new Set([
 ]);
 // MDX 1 put a <p> directly in these too (`<tr><td>a</td><td>b</td></tr>`),
 // which is invalid DOM and breaks React 18 hydration, so keep MDX 2's tree.
-const NO_P = new Set(['table', 'thead', 'tbody', 'tfoot', 'tr', 'p']);
+const NO_P = new Set([
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'p',
+  'ul',
+  'ol',
+]);
 
 const isBlank = (node) => node.type === 'text' && !node.value.trim();
 

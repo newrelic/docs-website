@@ -5,6 +5,7 @@ const remarkPlugins = [
   [require('remark-gfm').default, { singleTilde: false }],
   [require('remark-math').default, { singleDollarTextMath: false }],
   require('../remark-plugins/unwrap-jsx-lines'),
+  require('../remark-plugins/lift-blocks'),
   require('../remark-plugins/map-explicit-jsx'),
   require('../remark-plugins/jsx-style-strings'),
 ];
