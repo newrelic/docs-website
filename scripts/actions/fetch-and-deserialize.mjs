@@ -20,7 +20,7 @@ import {
 
 const { writeSync } = toVfile;
 // the MDX compiler the site builds with
-const { sync: compileMDX } = createRequire(import.meta.url)('@mdx-js/mdx');
+const { compileMDX } = createRequire(import.meta.url)('../utils/compile-mdx');
 const { frontmatter } = createRequire(import.meta.url)('../utils/frontmatter');
 
 // locales the English page sends for human translation (`translate:`)

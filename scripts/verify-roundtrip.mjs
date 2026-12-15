@@ -13,13 +13,9 @@ import { createRequire } from 'module';
 process.env.TRANSLATION_TYPE ??= 'machine';
 
 const require = createRequire(import.meta.url);
-const mdx = require('@mdx-js/mdx');
-// the site splits code blocks that swallowed an indented closing fence back
-// apart; without it, the English baseline here doesn't match what renders
-const fencedCodeBlocks = require('../plugins/gatsby-remark-mdx-v2-fenced-code-blocks');
-
-const siteFencedCodeBlocks = () => (markdownAST) =>
-  fencedCodeBlocks({ markdownAST });
+const { createProcessor } = require('@mdx-js/mdx');
+const { compileMDX, splitFrontmatter } = require('./utils/compile-mdx');
+const { remarkPlugins } = require('../gatsby/mdx-options');
 
 const { default: serializeMDX } = await import('./actions/serialize-mdx.mjs');
 const { default: deserializeHTML } = await import(
@@ -48,9 +44,14 @@ const textOf = (node) =>
 // Inline elements that render as blocks: a `<p>` directly inside them, or
 // alone in their own paragraph next to other content in a table cell.
 const findBlockInlines = (source) => {
-  const compiler = mdx.createMdxAstCompiler({
-    remarkPlugins: [siteFencedCodeBlocks],
+  // the hast the build renders (site remark plugins applied), lines in the file
+  const { content, offset } = splitFrontmatter(source);
+  let hast;
+  const processor = createProcessor({
+    remarkPlugins,
+    rehypePlugins: [() => (tree) => (hast = tree)],
   });
+  processor.runSync(processor.parse(content));
   const found = [];
 
   const walk = (node) => {
@@ -72,12 +73,12 @@ const findBlockInlines = (source) => {
     (node.children || []).forEach(walk);
   };
 
-  walk(compiler.runSync(compiler.parse(source)));
+  walk(hast);
 
   return found.map((node) => ({
     name: nameOf(node),
     text: textOf(node).trim(),
-    line: node.position && node.position.start.line,
+    line: node.position && node.position.start.line + offset,
   }));
 };
 
@@ -98,7 +99,7 @@ const verify = async (file) => {
   // English that doesn't compile is verify-mdx's job
   let expected;
   try {
-    mdx.sync(source);
+    compileMDX(source);
     expected = findBlockInlines(source).map((n) => `${n.name}:${n.text}`);
   } catch {
     return [];
@@ -116,7 +117,7 @@ const verify = async (file) => {
   const lineOf = lineFinder(source);
 
   try {
-    mdx.sync(output);
+    compileMDX(output);
   } catch (error) {
     const message = `${file}: does not compile after translation round-trip`;
 

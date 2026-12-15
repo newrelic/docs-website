@@ -5,17 +5,11 @@ const {
   validateReleaseDate,
 } = require('./frontmatter');
 const { verifyImageImports } = require('./image-import-utils.js');
-const mdx = require('@mdx-js/mdx');
+const { compileMDX } = require('./compile-mdx');
 const fs = require('fs');
 const cliProgress = require('cli-progress');
 const colors = require('ansi-colors');
-const unified = require('unified');
 const visit = require('unist-util-visit');
-const remarkParse = require('remark-parse');
-const remarkMdx = require('remark-mdx');
-const remarkMdxjs = require('remark-mdxjs');
-const remarkStringify = require('remark-stringify');
-const remarkFrontmatter = require('remark-frontmatter');
 
 const progressBar = new cliProgress.SingleBar(
   {
@@ -31,33 +25,22 @@ const progressBar = new cliProgress.SingleBar(
 
 const mdxErrors = [];
 
-const createAST = (mdxText) => {
-  const mdxAst = unified()
-    .use(remarkParse)
-    .use(remarkStringify, {
-      bullet: '*',
-      fences: true,
-      listItemIndent: '1',
-    })
-    .use(remarkMdx)
-    .use(remarkMdxjs)
-    .use(remarkFrontmatter, ['yaml'])
-    .parse(mdxText);
+const isComment = (node) =>
+  node.type === 'mdxFlowExpression' &&
+  /^\s*\/\*[\s\S]*\*\/\s*$/.test(node.value);
 
-  return mdxAst;
-};
-
-const verifyStepsChildren = (mdxAST) => {
-  let hasNonStepChild = false;
-  let nodeInfo;
-  visit(mdxAST, (node) => {
-    if (node.name !== 'Steps') {
-      return;
+// runs after the site's remark plugins, on the tree the build renders
+const remarkStepsChildren = () => (tree, file) => {
+  visit(tree, { name: 'Steps' }, (node) => {
+    if (
+      node.children.some((child) => child.name !== 'Step' && !isComment(child))
+    ) {
+      file.fail(
+        '<Steps> component must only contain <Step> components as immediate children',
+        node.position.start
+      );
     }
-    hasNonStepChild = node?.children?.some((el) => el.name !== 'Step');
-    nodeInfo = node.position.start;
   });
-  return { hasNonStepChild, nodeInfo };
 };
 
 const readFile = async (filePath) => {
@@ -65,20 +48,10 @@ const readFile = async (filePath) => {
 
   const mdxText = fs.readFileSync(filePath, 'utf8');
   try {
-    const jsx = mdx.sync(mdxText);
-    const mdxAst = createAST(mdxText);
-    const { hasNonStepChild, nodeInfo } = verifyStepsChildren(mdxAst);
-    if (hasNonStepChild) {
-      const customError = {
-        reason:
-          '<Steps> component must only contain <Step> components as immediate children',
-        ...nodeInfo,
-      };
-      throw customError;
-    }
+    compileMDX(mdxText, { checks: [remarkStepsChildren] });
   } catch (exception) {
     mdxErrors.push(`\x1b[35m MDX error:\x1b[0m ${filePath} \n
-        \x1b[31m${exception.reason}\x1b[0m
+        \x1b[31m${exception.reason || exception.message}\x1b[0m
       line: ${exception.line}
       column: ${exception.column}`);
 
