@@ -1,0 +1,178 @@
+---
+title: Tune Federated Logs performance
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: "Control how quickly new Federated Logs become queryable and how much S3 write cost you incur by tuning three gateway batching settings."
+redirects: []
+freshnessValidatedDate: 2026-12-16
+---
+
+The <DNT>Pipeline Control gateway</DNT> doesn't write every log line to storage the moment it arrives. Writing each record individually would create a huge number of tiny files and drive up S3 write costs. Instead it collects log records into a group and writes them out as a single file when the group is large enough.
+
+You control how frequently groups are written with three settings. Writing more frequently → lower time until queryable, higher S3 write cost. Writing less frequently → lower cost, higher time until queryable. No setting improves both.
+
+## Batching settings [#settings]
+
+A group of log records is written to S3 as a single file as soon as **any one** of these three limits is reached (whichever comes first):
+
+### `max_batch_size` — a record count limit [#max-batch-size]
+
+How many log records the <DNT>gateway</DNT> collects before writing to S3. Lower it to write more frequently (lower time until queryable, higher cost). Raise it to write less frequently (lower cost, higher time until queryable). Default is 25,000.
+
+### `max_batch_bytes` — a data size limit [#max-batch-bytes]
+
+This limits the size of each batch written to S3. It doesn't cap pod memory. Raising `max_batch_size` or `max_batch_bytes` raises peak memory usage, so watch pod memory and raise the memory limit if needed. Default is 50 MB / 52,428,800 bytes.
+
+### `flush_interval` — a time limit [#flush-interval]
+
+The maximum time the <DNT>gateway</DNT> waits before writing whatever records have accumulated, even if the group is not full. Without this limit, records could wait a long time during periods of low log volume when the group fills slowly. The timer only triggers a write if records are waiting. It does not produce empty writes. At high volume, the group usually fills before the timer fires, so the timer rarely triggers a write. Default is 5 seconds.
+
+## Which setting triggers a write [#write-trigger]
+
+A write is triggered by whichever limit is reached first. The effective time between writes is:
+
+```
+time between writes = the smallest of:
+  - flush_interval                              (the time limit)
+  - time to reach max_batch_size records        (the record count limit)
+  - time to reach max_batch_bytes of data       (the size limit)
+```
+
+Which limit triggers writes in practice depends on your log volume:
+
+| Your log volume | What usually triggers a write | Setting to tune |
+| --- | --- | --- |
+| **Low** | The time limit (`flush_interval`) — records accumulate slowly | `flush_interval` |
+| **Medium / High** | The record count (`max_batch_size`) — records accumulate quickly | `max_batch_size` |
+| **High + raised record count** | The size limit (`max_batch_bytes`) — size is reached before the record count | `max_batch_bytes` |
+
+<Callout variant="important">
+Tuning a limit that is not currently triggering writes has no effect. For example, raising `max_batch_size` does nothing at low volume if the time limit is already triggering writes first.
+</Callout>
+
+To identify which limit is triggering writes, run:
+
+```sql
+FROM Metric SELECT sum(otelcol_icebergexporter_batches_flushed_by_reason)
+WHERE service.name = 'pipeline-control-gateway'
+FACET flush_reason SINCE 1 hour ago
+```
+
+The `flush_reason` values are `max_size`, `max_bytes`, `timeout`, and `shutdown`.
+
+## Cost and time until queryable [#cost-time-until-queryable]
+
+Both cost and time until queryable depend on one thing: how often a group is written. They always move in opposite directions.
+
+| Write frequency | Time until queryable | S3 write cost |
+| --- | --- | --- |
+| **Often** (small groups / short interval) | Low | Higher — many small writes |
+| **Rarely** (large groups / long interval) | High | Lower |
+
+### Cost [#cost]
+
+Every time a group is written, the <DNT>gateway</DNT> makes one S3 write request. Your S3 write cost is proportional to the number of writes:
+
+```
+cost ∝ number of writes = time period ÷ time between writes
+```
+
+Fewer, larger groups → fewer write requests → lower cost. How large you can safely make a group is bounded by the <DNT>gateway pod's</DNT> available memory. More frequent writes also produce more small files, which increase commit and compaction work and can slow queries until compaction catches up.
+
+### Time until queryable [#time-until-queryable]
+
+Time until queryable is how long after a log record is generated it becomes queryable. It is made up of:
+
+```
+Time until queryable ≈ time between writes   (accumulation — what you control)
+              + ~5 seconds     (S3 write, notification, and commit — roughly fixed)
+```
+
+The part you control with these settings is the first term — how long a record waits before its group is written. The other two terms are roughly fixed and are not tuned here.
+
+## Configure your settings [#configure]
+
+You set these three values inside a `performance` block in your simplified config in <DNT>Pipeline Control</DNT>. There are two places you can put it. Values resolve **per field** with this precedence:
+
+**Partition value → setup value → built-in default**
+
+Anything you leave unset falls through to the next level, ending at the built-in defaults (`flush_interval: "5s"`, `max_batch_size: 25000`, `max_batch_bytes: 52428800`). A config that sets nothing keeps existing behavior unchanged.
+
+### Per partition — on the `fedlogsExporter` step [#per-partition]
+
+Set `performance` on a partition's exporter to tune just that partition. Each partition is pre-filled with the defaults. Change only the values you want to override.
+
+```yaml
+fedlogsExporter/<partitionId>:
+  performance:
+    flush_interval: "5s"
+    max_batch_size: 25000
+    max_batch_bytes: 52428800
+  config:
+    # ...storage / catalog / authentication — leave unchanged
+```
+
+### Per setup — on the `split/Fedlogs` step [#per-setup]
+
+Set `performance` on the setup's partition router to set a fallback for the setup. Because partitions are pre-filled with all three values, a partition only falls back to a setup value for a field you remove from the partition's `performance` block.
+
+```yaml
+split/Fedlogs_<setupId>:
+  kind: "fedlogs_partition_routing"
+  performance:
+    flush_interval: "30s"
+    max_batch_size: 100000
+  # ...
+```
+
+### Precedence example [#precedence-example]
+
+Given the two blocks earlier, partition `<partitionId>` resolves to:
+- `flush_interval: "5s"` and `max_batch_size: 25000` — from the partition block
+- `max_batch_bytes: 52428800` — the built-in default (neither level set it)
+
+The setup block has no effect on `<partitionId>` because all three fields are set in its partition block. For a setup value to apply, remove the field from the partition's `performance` block. A partition with `flush_interval` removed, for example, would fall through to the setup's `flush_interval: "30s"`.
+
+## Starting points by volume [#starting-points]
+
+The right values depend on how much log volume one <DNT>gateway pod</DNT> handles. The tables here give modeled starting points for three volume levels, assuming an average record size of ~1.3 KB.
+
+The writes/day figures are **per partition per pod**. To estimate your total: `total writes/day ≈ pods × partitions × 86,400 ÷ seconds between writes`. Gateway pods autoscale, so your per-pod volume changes as the fleet scales. Re-check which limit is triggering writes after significant scaling events.
+
+<Callout variant="tip">
+These are **starting points to tune from**, not guaranteed outcomes. Monitor your actual time until queryable and S3 costs after applying them, then adjust.
+</Callout>
+
+### Low volume — ~1 MB/s per pod (~770 records/sec) [#low-volume]
+
+At low volume, records accumulate slowly so the time limit (`flush_interval`) is what triggers writes. Adjusting the other two settings has little effect at this volume.
+
+| Goal | `flush_interval` | `max_batch_size` | `max_batch_bytes` | ~Time between writes | ~Time until queryable | S3 writes/day (per partition, per pod) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Lower latency** | 1s | 5,000 | 50 MB | ~1s | ~6s | Highest (~86k writes/day) |
+| **Balanced** | 30s | 25,000 | 50 MB | ~30s | ~35s | Low (~2.9k writes/day) |
+| **Lower cost** | 60s | 200,000 | 64 MB | ~60s | ~65s | Lowest (~1.4k writes/day) |
+
+### Medium volume — ~5 MB/s per pod (~3,850 records/sec) [#medium-volume]
+
+Batches fill quickly, so `max_batch_size` controls the flush (and `max_batch_bytes` at the low-cost end).
+
+| Goal | `flush_interval` | `max_batch_size` | `max_batch_bytes` | ~Time between writes | ~Time until queryable | S3 writes/day (per partition, per pod) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Lower latency** | 5s | **5,000** | 50 MB | ~1.3s | ~6s | Highest (~66k writes/day) |
+| **Balanced** | 30s | **25,000** | 50 MB | ~6.5s | ~12s | Medium (~13k writes/day) |
+| **Lower cost** | 60s | 200,000 | **64 MB** | ~13.4s | ~18s | Lowest (~6.4k writes/day) |
+
+### High volume — ~10 MB/s per pod (~7,700 records/sec) [#high-volume]
+
+Same pattern as medium volume: `max_batch_size` controls lower latency settings, `max_batch_bytes` controls the lowest-cost setting. Gateways under heavier load can run at higher per-pod rates. Start from this row and check which limit is triggering writes.
+
+| Goal | `flush_interval` | `max_batch_size` | `max_batch_bytes` | ~Time between writes | ~Time until queryable | S3 writes/day (per partition, per pod) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Lower latency** | 5s | **5,000** | 50 MB | ~0.65s | ~6s | Highest (~133k writes/day) |
+| **Balanced** | 30s | **25,000** | 50 MB | ~3.25s | ~8s | Medium (~27k writes/day) |
+| **Lower cost** | 60s | 200,000 | **64 MB** | ~6.7s | ~12s | Lowest (~13k writes/day) |
