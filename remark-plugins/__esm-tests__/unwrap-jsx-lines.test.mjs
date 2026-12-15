@@ -32,6 +32,11 @@ test('a JSX line right after a text line shares its paragraph', () => {
     html('Icon to show.\n<OptionReference>\n  A.B,\n</OptionReference>\n'),
     '<div data-mdx1-p>Icon to show.<OptionReference>A.B,</OptionReference></div>'
   );
+  // any component joined that way makes it a <div> (no <div> in a <p>)
+  assert.is(
+    html('Watch this:\n<Video id="x"/>\n'),
+    '<div data-mdx1-p>Watch this:<Video id></Video></div>'
+  );
   // and nothing in it gets a <p> of its own
   assert.is(
     html('Pick one:\n<ul>\n  <li>**A**: a.</li>\n</ul>\n'),
