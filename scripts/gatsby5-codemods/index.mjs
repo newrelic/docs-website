@@ -271,6 +271,9 @@ export const stepsChildren = (src) => {
   const tree = src.includes('<Steps') && parse(src);
   const edits = [];
   const lineStart = (offset) => src.lastIndexOf('\n', offset - 1) + 1;
+  // indent of the first non-blank line from offset on
+  const indentOf = (offset) =>
+    src.slice(offset).match(/^\s*?([ \t]*)\S/)[1].length;
   const walk = (node) => {
     if (node.name === 'Steps') {
       const steps = node.children.filter((child) => child.name === 'Step');
@@ -282,13 +285,37 @@ export const stepsChildren = (src) => {
 
         const from = lineStart(child.position.start.offset);
         const to = child.position.end.offset;
-        const text = src.slice(from, to);
         const before = steps
           .filter((step) => step.position.end.offset < from)
           .pop();
-        const at = before
+        const trailing = !steps.some(
+          (step) => step.position.start.offset > from
+        );
+        // Content after the last step goes after </Steps> (Gatsby 4 showed it
+        // below the steps); other content goes into the step before it, or
+        // the first one. Either way it takes the indent of where it lands.
+        const step = before || steps[0];
+        const target = trailing
+          ? indentOf(lineStart(node.position.start.offset))
+          : indentOf(src.indexOf('\n', step.position.start.offset) + 1);
+        const shift = target - indentOf(from);
+        const text = src
+          .slice(from, to)
+          .split('\n')
+          .map((line) =>
+            !line.trim()
+              ? line
+              : shift >= 0
+              ? ' '.repeat(shift) + line
+              : line.replace(new RegExp(`^[ \\t]{0,${-shift}}`), '')
+          )
+          .join('\n');
+        const at = trailing
+          ? node.position.end.offset
+          : before
           ? lineStart(src.lastIndexOf('</Step>', before.position.end.offset))
           : src.indexOf('\n', steps[0].position.start.offset);
+        const insert = trailing ? `\n\n${text}` : `\n${text}\n`;
 
         // take the blank line before it too
         const start = /\n[ \t]*\n$/.test(src.slice(0, from))
@@ -296,7 +323,7 @@ export const stepsChildren = (src) => {
           : from;
 
         edits.push({ at: start, remove: to - start + 1 });
-        edits.push({ at, insert: `\n${text}\n`, order: from });
+        edits.push({ at, insert, order: from });
       });
     }
 

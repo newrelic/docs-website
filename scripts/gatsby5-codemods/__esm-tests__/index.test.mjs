@@ -65,10 +65,20 @@ test('bold MDX 2 shows as asterisks is fixed, valid bold is not', () => {
 });
 
 test('content between steps moves into the step before it', () => {
-  const src = '<Steps>\n  <Step>\n    One\n  </Step>\n\n  Stray.\n</Steps>\n';
+  const src =
+    '<Steps>\n  <Step>\n    One\n  </Step>\n\n  Stray.\n\n  <Step>\n    Two\n  </Step>\n</Steps>\n';
 
   expect(stepsChildren(src)).toEqual(
-    '<Steps>\n  <Step>\n    One\n\n  Stray.\n  </Step>\n</Steps>\n'
+    '<Steps>\n  <Step>\n    One\n\n    Stray.\n  </Step>\n\n  <Step>\n    Two\n  </Step>\n</Steps>\n'
+  );
+});
+
+test('content after the last step moves after the steps', () => {
+  const src =
+    '<Steps>\n  <Step>\n    * One\n  </Step>\n\n  Summary.\n</Steps>\n\nNext.\n';
+
+  expect(stepsChildren(src)).toEqual(
+    '<Steps>\n  <Step>\n    * One\n  </Step>\n</Steps>\n\nSummary.\n\nNext.\n'
   );
 });
 
