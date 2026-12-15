@@ -36,6 +36,22 @@ import UserJourneyControls from './UserJourneyControls';
 import WhatsNextTile from './WhatsNextTile';
 import TypeDefReference from './TypeDefReference';
 
+// Images open full size in a new tab, except a TechTile icon (insideLink),
+// which is already inside the tile's link: links can't nest.
+const ImageLink = ({ insideLink, src, children }) =>
+  insideLink ? (
+    <span style={{ display: 'inline-block' }}>{children}</span>
+  ) : (
+    <a
+      href={src}
+      target="_blank"
+      rel="noreferrer"
+      style={{ display: 'inline-block' }}
+    >
+      {children}
+    </a>
+  );
+
 const defaultComponents = {
   a: (props) => <MDXLink {...props} displayExternalIcon />,
   img: (props) =>
@@ -62,12 +78,7 @@ const defaultComponents = {
           margin: '1em 0',
         }}
       >
-        <a
-          href={props.src}
-          target="_blank"
-          rel="noreferrer"
-          style={{ display: 'inline-block' }}
-        >
+        <ImageLink insideLink={props.insideLink} src={props.src}>
           <img
             width={props.width ? props.width : 'auto'}
             src={props.src}
@@ -89,7 +100,7 @@ const defaultComponents = {
             }
             loading="lazy"
           />
-        </a>
+        </ImageLink>
       </span>
     ),
   // Replaces animated GIFs. Behavior attributes (autoPlay, loop, playsInline)

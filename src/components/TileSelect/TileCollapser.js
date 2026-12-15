@@ -21,9 +21,10 @@ const SelectCollapser = ({
   const [height, setHeight] = useState(0);
   const { height: viewHeight } = useSpring({ height: isOpen ? height : 0 });
 
+  // the color doesn't animate; react-spring >= 9.2 resolves var() in springs
+  // from :root, where the theme doesn't define it, and throws
   const style = useSpring({
     transform: isOpen ? 'rotate(90deg)' : 'rotate(0deg)',
-    color: 'var(--primary-text-color)',
   });
 
   const previousIsOpen = usePrevious(isOpen);
@@ -129,7 +130,10 @@ const SelectCollapser = ({
             </Link>
           )}
         </h5>
-        <AnimatedFeatherIcon style={style} name="fe-chevron-right" />
+        <AnimatedFeatherIcon
+          style={{ ...style, color: 'var(--primary-text-color)' }}
+          name="fe-chevron-right"
+        />
       </button>
 
       <animated.div
