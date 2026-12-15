@@ -1,12 +1,12 @@
-const {
-  add,
-  addMinutes,
-  format,
-  isBefore,
-  isValid,
-  isWithinInterval,
-  parseISO,
-} = require('date-fns');
+// one module per function: `require('date-fns')` pulls all of date-fns into
+// the browser bundle (webpack 5 can't tree-shake a CommonJS require)
+const add = require('date-fns/add');
+const addMinutes = require('date-fns/addMinutes');
+const format = require('date-fns/format');
+const isBefore = require('date-fns/isBefore');
+const isValid = require('date-fns/isValid');
+const isWithinInterval = require('date-fns/isWithinInterval');
+const parseISO = require('date-fns/parseISO');
 
 const DATE_FORMAT = 'yyyy-MM-dd';
 
