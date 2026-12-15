@@ -1,7 +1,11 @@
 // Block elements written inside a line of text (`` `id` <h5>number</h5> ``,
 // a <Callout> continuing a text line) end up inside a <p>, which the browser
 // splits apart while parsing; React 18 then reports a hydration mismatch and
-// re-renders the page. Split the paragraph the way the browser does instead.
+// re-renders the page. Gatsby 4 (React 17) patched the DOM back to a <p>
+// holding the blocks, so render that paragraph as a <div data-mdx1-p>, which
+// MDXContainer styles like a <p>.
+// <li>s on a text line inside a list go into the list itself; MDX 1 wrapped
+// them in a <p>, so the list gets data-mdx1-inline-items (see MDXContainer).
 const BLOCKS = new Set([
   'blockquote',
   'div',
@@ -12,7 +16,6 @@ const BLOCKS = new Set([
   'h4',
   'h5',
   'h6',
-  'li',
   'ol',
   'p',
   'pre',
@@ -25,46 +28,43 @@ const BLOCKS = new Set([
   'InstallFeedback',
   'OptionReference',
 ]);
+const LISTS = new Set(['ul', 'ol']);
 
-const isBlock = (node) =>
-  node.type === 'mdxJsxTextElement' && BLOCKS.has(node.name);
-// a line break left between lifted blocks (`<li>…</li>  ` + newline)
+const isJsx = (node) => node.type === 'mdxJsxTextElement';
+const isBlock = (node) => isJsx(node) && BLOCKS.has(node.name);
+const isItem = (node) => isJsx(node) && node.name === 'li';
+// a line break left between items (`<li>…</li>  ` + newline)
 const isBlank = (node) =>
   node.type === 'break' || (node.type === 'text' && !node.value.trim());
 
-const split = (paragraph) => {
-  const result = [];
-  let run = [];
-  const flush = () => {
-    if (run.some((node) => !isBlank(node))) {
-      result.push({ ...paragraph, children: run });
-    }
-    run = [];
-  };
+const flag = (name) => ({ type: 'mdxJsxAttribute', name, value: '' });
 
-  paragraph.children.forEach((node) => {
-    if (isBlock(node)) {
-      flush();
-      result.push({ ...node, type: 'mdxJsxFlowElement' });
-    } else {
-      run.push(node);
-    }
-  });
-  flush();
-
-  return result;
-};
+const asDiv = (paragraph) => ({
+  type: 'mdxJsxFlowElement',
+  name: 'div',
+  attributes: [flag('data-mdx1-p')],
+  children: paragraph.children,
+  position: paragraph.position,
+});
 
 const walk = (node) => {
   if (!node.children) {
     return;
   }
 
-  node.children = node.children.flatMap((child) =>
-    child.type === 'paragraph' && child.children.some(isBlock)
-      ? split(child)
-      : [child]
-  );
+  node.children = node.children.flatMap((child) => {
+    if (child.type !== 'paragraph') {
+      return [child];
+    }
+
+    const content = child.children.filter((item) => !isBlank(item));
+    if (LISTS.has(node.name) && content.length && content.every(isItem)) {
+      node.attributes.push(flag('data-mdx1-inline-items'));
+      return content.map((item) => ({ ...item, type: 'mdxJsxFlowElement' }));
+    }
+
+    return child.children.some(isBlock) ? [asDiv(child)] : [child];
+  });
   node.children.forEach(walk);
 };
 

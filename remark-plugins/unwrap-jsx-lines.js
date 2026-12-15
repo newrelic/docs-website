@@ -65,6 +65,13 @@ const restore = (element) => {
   } else if (content.length === 1 && only.type === 'mdxTextExpression') {
     only.type = 'mdxFlowExpression';
     element.children = [only];
+  } else if (['ul', 'ol'].includes(element.name)) {
+    // MDX 1 put these <li>s in a <p>; see MDXContainer
+    element.attributes.push({
+      type: 'mdxJsxAttribute',
+      name: 'data-mdx1-inline-items',
+      value: '',
+    });
   } else if (!NO_P.has(element.name)) {
     const first = element.children[0];
     const last = element.children[element.children.length - 1];

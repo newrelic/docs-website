@@ -187,9 +187,32 @@ MDXBody.propTypes = {
   body: PropTypes.string.isRequired,
 };
 
+// Markup MDX 1 rendered inside a <p> (invalid, so React 17 patched it in the
+// browser): it now renders valid, styled as it looked then
+// (remark-plugins/lift-blocks.js, unwrap-jsx-lines.js).
+const mdx1Markup = css`
+  [data-mdx1-p] {
+    margin-top: 0;
+    margin-bottom: var(--paragraph-spacing);
+    line-height: 1.969rem;
+
+    &:last-child {
+      margin-bottom: 0;
+    }
+  }
+
+  [data-mdx1-inline-items] > li {
+    margin: 0;
+
+    &::marker {
+      color: inherit;
+    }
+  }
+`;
+
 const MDXContainer = ({ body, children, components }) => {
   return (
-    <MarkdownContainer>
+    <MarkdownContainer css={mdx1Markup}>
       <MDX components={{ ...defaultComponents, ...components }}>
         {body && <MDXBody body={body} />}
       </MDX>
