@@ -7,10 +7,11 @@ import {
   fixSource,
   imageImports,
   inlineCodeLines,
+  singleDollarMath,
   stepsChildren,
 } from '../index.mjs';
 
-const fence = '```js\nimport a from \'images/a.webp\'\n<DNT>/* x */</DNT>\n```';
+const fence = "```js\nimport a from 'images/a.webp'\n<DNT>/* x */</DNT>\n```";
 
 test('image imports become static paths, not in code', () => {
   const src = `import pic from 'images/a.webp'\n\n<img src={pic} />\n\n${fence}\n`;
@@ -28,7 +29,9 @@ test('comments in DNT get their braces back', () => {
 
 test('InlineCode split over lines goes back on one line', () => {
   expect(
-    inlineCodeLines('* Start it:\n  <InlineCode>\n  sudo start\n  </InlineCode>')
+    inlineCodeLines(
+      '* Start it:\n  <InlineCode>\n  sudo start\n  </InlineCode>'
+    )
   ).toEqual('* Start it: <InlineCode>sudo start</InlineCode>');
   expect(
     inlineCodeLines('<figcaption>\n<InlineCode>\nSELECT\n</InlineCode> example')
@@ -46,7 +49,9 @@ test('bold MDX 2 shows as asterisks is fixed, valid bold is not', () => {
   expect(boldFlanking('* **TimeTrace.**str** recursion**')).toEqual(
     '* **TimeTrace.**str** recursion**'
   );
-  expect(boldFlanking('**ok** and `**code**`')).toEqual('**ok** and `**code**`');
+  expect(boldFlanking('**ok** and `**code**`')).toEqual(
+    '**ok** and `**code**`'
+  );
 });
 
 test('content between steps moves into the step before it', () => {
@@ -54,6 +59,12 @@ test('content between steps moves into the step before it', () => {
 
   expect(stepsChildren(src)).toEqual(
     '<Steps>\n  <Step>\n    One\n\n  Stray.\n  </Step>\n</Steps>\n'
+  );
+});
+
+test('single-dollar LaTeX becomes double-dollar, prices stay text', () => {
+  expect(singleDollarMath('* $C_{est}$ = cores, costs $0.40 or $106')).toEqual(
+    '* $$C_{est}$$ = cores, costs $0.40 or $106'
   );
 });
 

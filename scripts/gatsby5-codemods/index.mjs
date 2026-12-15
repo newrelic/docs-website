@@ -16,9 +16,9 @@ const { remarkPlugins } = require('../../gatsby/mdx-options');
 const processor = createProcessor({ remarkPlugins });
 
 // MDX 2 tree with positions in the file (frontmatter blanked), or null
-const parse = (src) => {
+const parse = (src, parser = processor) => {
   try {
-    return processor.parse(
+    return parser.parse(
       src.replace(/^---\n[\s\S]*?\n---\n/, (frontmatter) =>
         frontmatter.replace(/[^\n]/g, ' ')
       )
@@ -296,12 +296,51 @@ export const stepsChildren = (src) => {
     );
 };
 
+// The site turns off single-dollar math (remark-math 5 would read prices like
+// `$0.40 … $106` as math). Real math written `$C_{est}$` becomes `$$C_{est}$$`,
+// which is still inline.
+const singleDollarParser = createProcessor({
+  remarkPlugins: [
+    require('remark-gfm').default,
+    require('remark-math').default,
+  ],
+});
+const LATEX = /_\{|\^\{|\\[a-zA-Z]/;
+
+export const singleDollarMath = (src) => {
+  const tree = LATEX.test(src) && parse(src, singleDollarParser);
+  const edits = [];
+  const walk = (node) => {
+    const { start, end } = node.position || {};
+    if (
+      node.type === 'inlineMath' &&
+      LATEX.test(node.value) &&
+      src[start.offset] === '$' &&
+      src[start.offset + 1] !== '$'
+    ) {
+      edits.push(end.offset - 1, start.offset);
+    }
+    (node.children || []).forEach(walk);
+  };
+
+  if (!tree) {
+    return src;
+  }
+
+  walk(tree);
+
+  return edits
+    .sort((a, b) => b - a)
+    .reduce((text, at) => `${text.slice(0, at)}$${text.slice(at)}`, src);
+};
+
 export const FIXES = {
   imageImports,
   dntComments,
   inlineCodeLines,
   boldFlanking,
   stepsChildren,
+  singleDollarMath,
 };
 
 export const fixSource = (src) =>
