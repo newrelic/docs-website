@@ -36,15 +36,22 @@ export const DocTile = ({
         {number && <Number>{number}</Number>}
         {title}
       </h3>
-      <p
+      {/* a div: MDX children are paragraphs, which can't be in a <p>. The
+          line-height and last-child margin are the global <p> styles. */}
+      <div
         css={css`
           color: currentColor;
           font-size: 18px;
+          line-height: 1.969rem;
           margin-bottom: 0.8rem;
+
+          &:last-child {
+            margin-bottom: 0;
+          }
         `}
       >
         {children}
-      </p>
+      </div>
     </>
   ) : (
     <h4
