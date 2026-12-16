@@ -5,8 +5,15 @@ tags:
   - workflow
   - best practices
   - workflow automation best practices
-metaDescription: "Build reliable, maintainable workflows that handle errors gracefully and scale with your operations."
-freshnessValidatedDate: 2026-02-24
+  - secrets management
+  - sharable secrets
+  - credential security
+  - error handling
+  - workflow security
+  - AWS IAM
+  - workflow performance
+metaDescription: "Best practices for New Relic Workflow Automation: secure credentials with secrets management and sharable secrets, handle errors, test workflows, and optimize performance."
+freshnessValidatedDate: 2026-12-02
 ---
 
 Build reliable workflows that handle errors gracefully, protect sensitive data, and scale with your operations. Follow these patterns to create maintainable automations.
@@ -27,10 +34,10 @@ Use input parameters to make workflows reusable across environments instead of d
 **Example**: One EC2 resize workflow with region and instance type parameters:
 
   ```yaml
-    inputs:
-      awsRegion: us-east-1
-      instanceType: t3.medium
-      instanceId: i-1234567890abcdef0
+  inputs:
+    awsRegion: us-east-1
+    instanceType: t3.medium
+    instanceId: i-1234567890abcdef0
   ```
 
 This replaces creating separate workflows for each region or instance type.
@@ -53,25 +60,25 @@ When critical steps can fail, add fallback actions that notify your team.
 **Example**: Send Slack notification even if a step fails using `ignoreErrors`:
 
   ```yaml
-    - name: sendNotification
-      type: action
-      action: aws.execute.api
-      version: 1
-      ignoreErrors: true
-      inputs:
-        service: sqs
-        api: send_message
-        parameters:
-          MessageBody: "Rollback notification"
-          QueueUrl: "${{ .workflowInputs.queueUrl }}"
+  - name: sendNotification
+    type: action
+    action: aws.execute.api
+    version: 1
+    ignoreErrors: true
+    inputs:
+      service: sqs
+      api: send_message
+      parameters:
+        MessageBody: "Rollback notification"
+        QueueUrl: "${{ .workflowInputs.queueUrl }}"
 
-    - name: logResult
-      type: action
-      action: newrelic.ingest.sendLogs
-      version: 1
-      inputs:
-        logs:
-          - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
+  - name: logResult
+    type: action
+    action: newrelic.ingest.sendLogs
+    version: 1
+    inputs:
+      logs:
+        - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
   ```
 
 Use `ignoreErrors: true` to continue workflow execution even if a step fails.
@@ -84,26 +91,58 @@ Include these details in error logs:
   - Error message from the service
   - Timestamp
 
+**Example**: Log error details after a failed HTTP call:
+
+  ```yaml
+  - name: callAPI
+    type: action
+    action: http.post
+    version: 1
+    ignoreErrors: true
+    inputs:
+      url: "${{ .workflowInputs.apiUrl }}"
+
+  - name: checkResult
+    type: switch
+    switch:
+      - condition: "${{ .steps.callAPI.outputs.success == false }}"
+        next: logAPIError
+    next: end
+
+  - name: logAPIError
+    type: action
+    action: newrelic.ingest.sendLogs
+    version: 1
+    inputs:
+      logs:
+        - message: "Step failed: callAPI"
+          attributes:
+            action: "http.post"
+            success: "${{ .steps.callAPI.outputs.success }}"
+            errorMessage: "${{ .steps.callAPI.outputs.errorMessage }}"
+            timestamp: "${{ .workflowConstants.startedAt }}"
+  ```
+
 ## Secure credentials
 
-Store all sensitive values in New Relic's secrets manager. Never hardcode credentials in workflow definitions.
+Store all sensitive values in New Relic's secrets manager. Never hardcode credentials in workflow definitions. For workflow-level access controls such as approval gates and role restrictions, see [Security](#security).
 
 ### Use secrets manager
 
 Store AWS credentials, API tokens, and passwords:
 
-  ```yaml
-    mutation {
-      secretsManagementCreateSecret(
-        scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
-        namespace: "aws"
-        key: "awsAccessKeyId"
-        description: "AWS Access Key ID for workflow automation"
-        value: "YOUR_AWS_ACCESS_KEY_ID"
-      ) {
-        key
-      }
+  ```graphql
+  mutation {
+    secretsManagementCreateSecret(
+      scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
+      namespace: "aws"
+      key: "awsAccessKeyId"
+      description: "AWS Access Key ID for workflow automation"
+      value: "YOUR_AWS_ACCESS_KEY_ID"
+    ) {
+      key
     }
+  }
   ```
 
 Reference secrets: `${{ :secrets:awsAccessKeyId }}`
@@ -124,14 +163,36 @@ Grant only required permissions. Start with read-only, add write permissions onl
 **AWS IAM policy example** for SQS:
 
   ```json
-    {
-      "Effect": "Allow",
-      "Action": "sqs:SendMessage",
-      "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
-    }
+  {
+    "Effect": "Allow",
+    "Action": "sqs:SendMessage",
+    "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
+  }
   ```
 
 This restricts access to one specific queue.
+
+### Use sharable secrets for access-restricted credentials
+
+All users with account or organization permissions can access standard secrets. Use a sharable secret when you need to control exactly who can access a credential — granting explicit access to specific users, groups, or system identities.
+
+You reference sharable secrets in workflow definitions using the same `${{ :secrets:<keyName> }}` syntax as standard secrets. The difference is in how access is managed, not in how you reference the secret.
+
+Prefer sharable secrets in these situations:
+
+- A credential should be available only to specific teams
+- Multiple workflows should have independent access to separate credentials
+- An automated process should access a secret, but individual users shouldn't
+
+At runtime, the workflow engine checks whether the principal that triggered the workflow — the user, scheduled trigger, or webhook acting on the workflow's behalf — has access to each referenced secret. If the principal doesn't have access, the workflow fails.
+
+For workflows triggered by webhooks, schedules, or other automated processes, grant access to the workflow's system identity. Each automated process in New Relic has a unique system identity, and granting that identity access to a sharable secret gives the workflow read access to the secret at runtime.
+
+<Callout variant="important">
+  If you delete a sharable secret or revoke its access, any workflow run that references it will fail.
+</Callout>
+
+To create a sharable secret, grant access to a workflow, and manage permissions, see [Secrets management service](/docs/apis/nerdgraph/examples/nerdgraph-api-secret-management-service/#sharable-secrets).
 
 ## Test before production
 
@@ -173,19 +234,42 @@ Build efficient workflows that execute quickly.
 Store query results and reference them multiple times:
 
   ```yaml
-    - name: getAlertDetails
-      action: newrelic.nerdgraph.execute
+  - name: getAlertDetails
+    action: newrelic.nerdgraph.execute
 
-    - name: sendToSlack
-      inputs:
-        text: "${{ .steps.getAlertDetails.outputs.data }}"
+  - name: sendToSlack
+    inputs:
+      text: "${{ .steps.getAlertDetails.outputs.data }}"
 
-    - name: updateJira
-      inputs:
-        body: "${{ .steps.getAlertDetails.outputs.data }}"
+  - name: updateJira
+    inputs:
+      body: "${{ .steps.getAlertDetails.outputs.data }}"
   ```
 
 **Don't**: Query alert details separately for Slack and Jira.
+
+### Use selectors to limit step output
+
+When an action returns a large response, use `selectors` to extract only the fields subsequent steps need. This reduces the data passed between steps and keeps expressions readable.
+
+**Example**: Extract entity name and severity instead of passing the full NerdGraph response:
+
+  ```yaml
+  - name: getAlertDetails
+    type: action
+    action: newrelic.nerdgraph.execute
+    version: 1
+    inputs:
+      graphql: |
+        { actor { entity(guid: "${{ .workflowInputs.entityGuid }}") { name alertSeverity } } }
+      selectors:
+        - name: entityName
+          expression: ".data.actor.entity.name"
+        - name: severity
+          expression: ".data.actor.entity.alertSeverity"
+  ```
+
+Reference extracted values directly in subsequent steps: `${{ .steps.getAlertDetails.outputs.entityName }}` instead of `${{ .steps.getAlertDetails.outputs.data.actor.entity.name }}`.
 
 ## Monitor and maintain
 
@@ -240,26 +324,26 @@ Explain what, when, and who:
 When using conditional logic or loops, explain the logic:
 
   ```yaml
-    - name: checkCPU
-      # Query CPU for last 10 minutes to avoid false positives
-      type: action
-      action: newrelic.nerdgraph.execute
-      version: 1
+  - name: checkCPU
+    # Query CPU for last 10 minutes to avoid false positives
+    type: action
+    action: newrelic.nerdgraph.execute
+    version: 1
 
-    - name: decideAction
-      # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
-      type: switch
-      switch:
-        - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
-          next: resizeInstance
-        - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
-          next: sendWarning
-      next: noAction
+  - name: decideAction
+    # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
+    type: switch
+    switch:
+      - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
+        next: resizeInstance
+      - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
+        next: sendWarning
+    next: noAction
   ```
 
 ## Security
 
-Protect workflows and the resources they access.
+Protect workflows and the resources they access. For credential and secrets management, see [Secure credentials](#secure-credentials).
 
 ### Use approval gates for destructive operations
 

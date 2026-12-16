@@ -37,6 +37,8 @@ import AttachmentIcon from './newrelic/attachment';
 import DocLinkIcon from './newrelic/doc-link';
 import MediaStreamingIcon from './newrelic/media-streaming';
 import CloudCostIcon from './newrelic/cci';
+import EbpfIcon from './newrelic/ebpf';
+import ControlIcon from './newrelic/control';
 
 export default {
   ...defaultIcons,
@@ -78,4 +80,6 @@ export default {
   attachment: AttachmentIcon,
   'doc-link': DocLinkIcon,
   cci: CloudCostIcon,
+  ebpf: EbpfIcon,
+  control: ControlIcon,
 };

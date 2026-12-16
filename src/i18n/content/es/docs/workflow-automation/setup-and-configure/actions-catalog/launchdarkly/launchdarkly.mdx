@@ -1,0 +1,4320 @@
+---
+title: Acciones de LaunchDarkly
+tags:
+  - workflow automation
+  - LaunchDarkly
+  - feature flags
+  - feature flag management
+metaDescription: 'Reference for LaunchDarkly workflow automation actions for managing feature flags, projects, environments, rollouts, and context targets.'
+freshnessValidatedDate: '2026-11-19T00:00:00.000Z'
+contentType: page
+audience:
+  - human
+  - ai
+surface:
+  - ui
+integration: LaunchDarkly
+flow:
+  prev: /docs/workflow-automation/setup-and-configure/actions-catalog/jenkins/jenkins-queue
+  next: /docs/workflow-automation/setup-and-configure/actions-catalog/http/http
+translationType: machine
+---
+
+Las acciones de LaunchDarkly le permiten administrar los indicadores de características directamente desde los flujos de trabajo. Puede enumerar proyectos y entornos, crear y modificar marcas, activar o desactivar marcas, administrar implementaciones porcentuales y controlar qué contextos reciben una variación de marca determinada.
+
+Todas las acciones se autentican con un token de acceso personal o de servicio de LaunchDarkly enviado como el encabezado `Authorization` sin procesar —sin el prefijo `Bearer`. Cada acción acepta una entrada `baseUrl` opcional para que pueda dirigirse a la instancia de la UE (`https://app.eu.launchdarkly.com`) o federal (`https://app.launchdarkly.us`) en lugar de la instancia predeterminada de EE. UU.
+
+<Callout variant="tip">
+Las expresiones de selector para las acciones de LaunchDarkly deben analizar `responseBody` como JSON. Inicie cada expresión de selector con `.responseBody | fromjson`, por ejemplo, `.responseBody | fromjson.key`.
+</Callout>
+
+## Requisitos previos
+
+* Una cuenta de LaunchDarkly con al menos un proyecto.
+* Un token de acceso personal o de servicio con los roles requeridos para las acciones que planea usar. Consulte los [tokens de acceso de la API de LaunchDarkly](https://docs.launchdarkly.com/home/account-security/api-access-tokens).
+* Almacene el token como un secreto en el servicio de secretos de New Relic y haga referencia a él mediante `${{ :secrets:<keyName> }}`.
+
+## Referencia de acciones [#action-reference]
+
+| Acción                                                                   | Qué hace                                                                                   | Entradas clave requeridas                                                                      |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| [`launchDarkly.project.list`](#project-list)                             | Listar todos los proyectos en la cuenta                                                    | `token`                                                                                        |
+| [`launchDarkly.environment.list`](#environment-list)                     | Listar entornos en un proyecto                                                             | `token`, `projectKey`                                                                          |
+| [`launchDarkly.flag.create`](#flag-create)                               | Crear una marca —devuelve los ID de variación necesarios para las acciones de segmentación | `token`, `projectKey`, `name`, `key`                                                           |
+| [`launchDarkly.flag.get`](#flag-get)                                     | Obtener configuración del indicador                                                        | `token`, `projectKey`, `featureFlagName`                                                       |
+| [`launchDarkly.flag.list`](#flag-list)                                   | Listar indicadores en un proyecto                                                          | `token`, `projectKey`                                                                          |
+| [`launchDarkly.flag.toggle`](#flag-toggle)                               | Activar o desactivar un indicador en un entorno                                            | `token`, `projectKey`, `env`, `featureFlagName`, `enabled`                                     |
+| [`launchDarkly.flag.archive`](#flag-archive)                             | Eliminar lógicamente una marca (reversible)                                                | `token`, `projectKey`, `featureFlagName`                                                       |
+| [`launchDarkly.flag.copy`](#flag-copy)                                   | Copiar la configuración de marcas entre entornos (solo plan Enterprise)                    | `token`, `projectKey`, `featureFlagName`, `sourceEnvironmentKey`, `targetEnvironmentKey`       |
+| [`launchDarkly.flagStatus.get`](#flagstatus-get)                         | Obtener el estado del ciclo de vida del indicador en un entorno                            | `token`, `projectKey`, `env`, `featureFlagName`                                                |
+| [`launchDarkly.flagStatus.list`](#flagstatus-list)                       | Enumerar los estados de todas las marcas en un entorno                                     | `token`, `projectKey`, `env`                                                                   |
+| [`launchDarkly.rollout.get`](#rollout-get)                               | Obtener porcentajes de implementación actuales                                             | `token`, `projectKey`, `env`, `featureFlagName`                                                |
+| [`launchDarkly.rollout.update`](#rollout-update)                         | Establecer porcentajes de implementación                                                   | `token`, `projectKey`, `env`, `featureFlagName`, `rolloutWeights`                              |
+| [`launchDarkly.contextTarget.add`](#contexttarget-add)                   | Fijar contextos específicos a una variación                                                | `token`, `projectKey`, `env`, `featureFlagName`, `variationId`, `contextKeys`                  |
+| [`launchDarkly.contextTarget.remove`](#contexttarget-remove)             | Eliminar contextos de la segmentación individual                                           | `token`, `projectKey`, `env`, `featureFlagName`, `variationId`, `contextKeys`                  |
+| [`launchDarkly.contextTargetExpiry.add`](#contexttargetexpiry-add)       | Programar un contexto para que se elimine de la segmentación en un momento dado            | `token`, `projectKey`, `env`, `featureFlagName`, `contextKey`, `variationId`, `expirationDate` |
+| [`launchDarkly.contextTargetExpiry.update`](#contexttargetexpiry-update) | Cambiar la hora a la que se activa un vencimiento programado                               | `token`, `projectKey`, `env`, `featureFlagName`, `contextKey`, `variationId`, `expirationDate` |
+| [`launchDarkly.contextTargetExpiry.remove`](#contexttargetexpiry-remove) | Cancelar un vencimiento programado                                                         | `token`, `projectKey`, `env`, `featureFlagName`, `contextKey`, `variationId`                   |
+
+## Patrones comunes [#common-patterns]
+
+### Desactivar una marca durante un incidente [#pattern-disable]
+
+Utilice [`launchDarkly.flag.toggle`](#flag-toggle) con `enabled: false`. Esta es una operación de un solo paso —no se necesitan otras acciones.
+
+### Implementar gradualmente un indicador y promoverlo al 100 % [#pattern-rollout]
+
+1. Cree la marca con [`launchDarkly.flag.create`](#flag-create) —capture los ID de variación de la respuesta.
+2. Establezca un lanzamiento inicial bajo con [`launchDarkly.rollout.update`](#rollout-update) mediante los ID de variación capturados.
+3. Supervise con [`launchDarkly.flagStatus.get`](#flagstatus-get) hasta que el indicador alcance el estado `active`.
+4. Promueva al 100 % con otro [`launchDarkly.rollout.update`](#rollout-update).
+5. Archive con [`launchDarkly.flag.archive`](#flag-archive) cuando se complete la implementación.
+
+### Realice una prueba beta con usuarios designados y acceso de vencimiento automático [#pattern-beta]
+
+1. Agregue usuarios específicos con [`launchDarkly.contextTarget.add`](#contexttarget-add) —esta acción acepta una lista de claves de contexto.
+2. Programe la eliminación automática para cada usuario con [`launchDarkly.contextTargetExpiry.add`](#contexttargetexpiry-add) —esta acción acepta un solo `contextKey`, por lo que necesita un paso por usuario.
+3. Para ampliar el acceso, use [`launchDarkly.contextTargetExpiry.update`](#contexttargetexpiry-update).
+4. Para cancelar la eliminación programada por completo, use [`launchDarkly.contextTargetExpiry.remove`](#contexttargetexpiry-remove).
+
+## Listar proyectos [#project-list]
+
+**Identificador de acción:** `launchDarkly.project.list`
+
+Enumera los proyectos en la cuenta de LaunchDarkly.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-projlist-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-projlist-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-projlist-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-projlist-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly enviado como el encabezado `Authorization`. Debe pasarse como un secreto. Por ejemplo, `${{ :secrets:launchDarklyApiToken }}`.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`. Use `https://app.eu.launchdarkly.com` para la instancia de la UE o `https://app.launchdarkly.us` para la instancia federal. Sin barra diagonal final ni ruta.
+</td>
+</tr>
+
+<tr>
+<td>
+`limit`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número máximo de proyectos a devolver. Por ejemplo, `20`.
+</td>
+</tr>
+
+<tr>
+<td>
+`offset`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número de elementos que se omitirán para la paginación. Por ejemplo, `0`.
+</td>
+</tr>
+
+<tr>
+<td>
+`filter`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Expresión de filtro de LaunchDarkly para refinar los resultados. Por ejemplo, `query:checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`sort`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Campo por el cual ordenar. Anteponga `-` para orden descendente. Por ejemplo, `name`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. `responseBody` es una cadena JSON —inicie cada expresión con `.responseBody | fromjson`. Por ejemplo, `[{"name": "projectKeys", "expression": "[.responseBody | fromjson.items[].key]"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-projlist-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String, el JSON sin procesar de LaunchDarkly). El cuerpo incluye `items` (matriz de proyectos) y `totalCount` (Int). Para obtener más información, consulte la [API Get projects](https://launchdarkly.com/docs/api/projects/get-projects).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-projlist-example">
+```yaml
+name: listLaunchDarklyProjects
+description: List all projects in the LaunchDarkly account
+steps:
+  - name: listProjects
+    type: action
+    action: launchDarkly.project.list
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      selectors:
+        - name: projectKeys
+          expression: "[.responseBody | fromjson.items[].key]"
+        - name: totalCount
+          expression: ".responseBody | fromjson.totalCount"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Listar entornos [#environment-list]
+
+**Identificador de acción:** `launchDarkly.environment.list`
+
+Enumera los entornos en un proyecto de LaunchDarkly.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-envlist-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-envlist-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-envlist-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-envlist-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`limit`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número máximo de entornos a devolver.
+</td>
+</tr>
+
+<tr>
+<td>
+`offset`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número de elementos que se omitirán para la paginación.
+</td>
+</tr>
+
+<tr>
+<td>
+`filter`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Expresión de filtro de LaunchDarkly. Por ejemplo, `query:checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`sort`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Campo por el cual ordenar. Anteponga `-` para orden descendente.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "environmentKeys", "expression": "[.responseBody | fromjson.items[].key]"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-envlist-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items` (matriz de entornos) y `totalCount` (Int). Para obtener más información, consulte la [API Get environments](https://launchdarkly.com/docs/api/environments/get-environments-by-project).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-envlist-example">
+```yaml
+name: listLaunchDarklyEnvironments
+description: List all environments in a LaunchDarkly project
+steps:
+  - name: listEnvironments
+    type: action
+    action: launchDarkly.environment.list
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      selectors:
+        - name: environmentKeys
+          expression: "[.responseBody | fromjson.items[].key]"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Crear un indicador [#flag-create]
+
+**Identificador de acción:** `launchDarkly.flag.create`
+
+Crea una marca de característica en un proyecto de LaunchDarkly. De manera predeterminada, es una marca booleana cuando no se proporcionan `variations`. Utilice los ID de variación de `response` en los pasos posteriores que tengan como objetivo variaciones específicas.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flagcreate-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flagcreate-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flagcreate-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flagcreate-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`name`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Nombre del indicador legible por humanos. Por ejemplo, `New checkout flow`.
+</td>
+</tr>
+
+<tr>
+<td>
+`key`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Clave única del indicador utilizada para hacer referencia al indicador en el código y en otras acciones. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`description`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Descripción de la marca. Por ejemplo, `Gates the new checkout flow`.
+</td>
+</tr>
+
+<tr>
+<td>
+`tags`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Etiquetas para adjuntar. Por ejemplo, `["checkout", "release"]`.
+</td>
+</tr>
+
+<tr>
+<td>
+`temporary`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+**Opcional.** Indica si la marca es temporal. El valor predeterminado de LaunchDarkly es `true`; pase `false` para crear una marca permanente.
+</td>
+</tr>
+
+<tr>
+<td>
+`variations`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Variaciones de la marca, cada una con un `value` y, de forma opcional, `name` y `description`. Omita para crear una marca booleana. Por ejemplo, `[{"value": true, "name": "Enabled"}, {"value": false, "name": "Disabled"}]`.
+</td>
+</tr>
+
+<tr>
+<td>
+`defaults`
+</td>
+
+<td>
+Mapa
+</td>
+
+<td>
+**Opcional.** Índices de las variaciones predeterminadas de activación y desactivación. Tanto `onVariation` como `offVariation` son requeridos si se proporciona este mapa. Por ejemplo, `{"onVariation": 0, "offVariation": 1}`.
+</td>
+</tr>
+
+<tr>
+<td>
+`clientSideAvailability`
+</td>
+
+<td>
+Mapa
+</td>
+
+<td>
+**Opcional.** Indica si se debe exponer la marca a los SDK del lado del cliente. Tanto `usingEnvironmentId` como `usingMobileKey` son requeridos si se proporciona este mapa. Por ejemplo, `{"usingEnvironmentId": true, "usingMobileKey": false}`.
+</td>
+</tr>
+
+<tr>
+<td>
+`maintainerId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** ID de miembro del responsable de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`customProperties`
+</td>
+
+<td>
+Mapa
+</td>
+
+<td>
+**Opcional.** Propiedades personalizadas para adjuntar a la marca. Por ejemplo, `{"jira": {"name": "Jira", "value": ["NR-1234"]}}`.
+</td>
+</tr>
+
+<tr>
+<td>
+`clone`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Clave de una marca existente desde la cual clonar, incluida su segmentación en cada entorno.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "flagKey", "expression": ".responseBody | fromjson.key"}, {"name": "variationIds", "expression": "[.responseBody | fromjson.variations[]._id]"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagcreate-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye la representación completa de la marca, que incluye `key` (String), `name` (String), `variations` (matriz —cada variación tiene un `_id` que puede pasar a las acciones de segmentación) y la configuración por entorno en `environments`. Para obtener más información, consulte la [API de creación de marca de característica](https://launchdarkly.com/docs/api/feature-flags/post-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagcreate-example">
+```yaml
+name: createFeatureFlag
+description: Create a permanent boolean feature flag and capture its variation IDs
+steps:
+  - name: createFlag
+    type: action
+    action: launchDarkly.flag.create
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      name: New checkout flow
+      key: new-checkout
+      temporary: false
+      selectors:
+        - name: flagKey
+          expression: ".responseBody | fromjson.key"
+        - name: trueVariationId
+          expression: ".responseBody | fromjson.variations[0]._id"
+        - name: falseVariationId
+          expression: ".responseBody | fromjson.variations[1]._id"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+<Callout variant="important">
+`flag.create` devuelve un ID de variación para cada variación en `responseBody.variations[]._id`. Capture estos ID con selectores —los necesita en cada paso posterior que tenga como objetivo una variación específica: `flag.toggle`, `rollout.update`, `contextTarget.add`, `contextTarget.remove` y las tres acciones `contextTargetExpiry`.
+</Callout>
+
+## Obtener una marca [#flag-get]
+
+**Identificador de acción:** `launchDarkly.flag.get`
+
+Obtiene la configuración de un indicador de característica, opcionalmente limitada a un entorno.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flagget-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flagget-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flagget-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flagget-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Limite la respuesta a este entorno. Omita para incluir todos los entornos. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "flagName", "expression": ".responseBody | fromjson.name"}, {"name": "on", "expression": ".responseBody | fromjson.environments.production.on"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagget-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye la representación completa de la marca. Para obtener más información, consulte la [API de obtención de marca de característica](https://launchdarkly.com/docs/api/feature-flags/get-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagget-example">
+```yaml
+name: getFeatureFlag
+description: Get the configuration of a feature flag for one environment
+steps:
+  - name: getFlag
+    type: action
+    action: launchDarkly.flag.get
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      featureFlagName: new-checkout
+      env: production
+      selectors:
+        - name: flagName
+          expression: ".responseBody | fromjson.name"
+        - name: on
+          expression: ".responseBody | fromjson.environments.production.on"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Listar marcas [#flag-list]
+
+**Identificador de acción:** `launchDarkly.flag.list`
+
+Enumera los indicadores de característica en un proyecto de LaunchDarkly.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flaglist-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flaglist-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flaglist-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flaglist-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`limit`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número máximo de indicadores a devolver.
+</td>
+</tr>
+
+<tr>
+<td>
+`offset`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Número de elementos que se omitirán para la paginación.
+</td>
+</tr>
+
+<tr>
+<td>
+`filter`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Expresión de filtro de LaunchDarkly. Por ejemplo, `query:checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`sort`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Campo por el cual ordenar. Anteponga `-` para orden descendente.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Incluya la configuración de indicadores para este entorno en la respuesta.
+</td>
+</tr>
+
+<tr>
+<td>
+`tag`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Devolver solo las marcas con esta etiqueta. Por ejemplo, `release`.
+</td>
+</tr>
+
+<tr>
+<td>
+`archived`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+**Opcional.** Devolver marcas archivadas en lugar de activas. El valor predeterminado es `false`.
+</td>
+</tr>
+
+<tr>
+<td>
+`summary`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+**Opcional.** Devolver un resumen de cada marca sin la configuración completa por entorno. Por ejemplo, `true`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "flagKeys", "expression": "[.responseBody | fromjson.items[].key]"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flaglist-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items` (matriz de marcas) y `totalCount` (Int). Para obtener más información, consulte la [API de obtención de marcas de características](https://launchdarkly.com/docs/api/feature-flags/get-feature-flags).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flaglist-example">
+```yaml
+name: listFeatureFlags
+description: List all flags with a given tag
+steps:
+  - name: listFlags
+    type: action
+    action: launchDarkly.flag.list
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      tag: release
+      selectors:
+        - name: flagKeys
+          expression: "[.responseBody | fromjson.items[].key]"
+        - name: totalCount
+          expression: ".responseBody | fromjson.totalCount"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Alternar una marca [#flag-toggle]
+
+**Identificador de acción:** `launchDarkly.flag.toggle`
+
+Activa o desactiva un indicador de característica en un entorno.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flagtoggle-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flagtoggle-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flagtoggle-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flagtoggle-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`enabled`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+**Requerido.** `true` activa la marca; `false` la desactiva.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca. Por ejemplo, `Enabled by incident workflow`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "on", "expression": ".responseBody | fromjson.environments.production.on"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagtoggle-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye la representación actualizada del indicador. Para obtener más información, consulte la [API de actualización de marca de característica](https://launchdarkly.com/docs/api/feature-flags/patch-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagtoggle-example">
+```yaml
+name: enableFeatureFlag
+description: Turn a feature flag on in production
+steps:
+  - name: toggleFlag
+    type: action
+    action: launchDarkly.flag.toggle
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      enabled: true
+      comment: Enabled by incident workflow
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Archivar una marca [#flag-archive]
+
+**Identificador de acción:** `launchDarkly.flag.archive`
+
+Archiva una marca de característica en un proyecto de LaunchDarkly. El archivado es una desactivación temporal reversible: el indicador se oculta de la lista de indicadores y se puede restaurar en LaunchDarkly. La clave de la marca permanece reservada hasta que se restaura la marca, por lo que un flujo de trabajo no puede volver a crear una marca con la misma clave mientras esté archivada.
+
+<Callout variant="important">
+No hay una acción de eliminación para las marcas de LaunchDarkly. La eliminación permanente no se puede revertir si un flujo de trabajo se ejecuta por error. Use `launchDarkly.flag.archive` en su lugar —se puede deshacer en LaunchDarkly.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flagarchive-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flagarchive-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flagarchive-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flagarchive-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca. Por ejemplo, `Archived by cleanup workflow`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "archived", "expression": ".responseBody | fromjson.archived"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagarchive-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo es la marca actualizada con `archived` establecido en `true`. Para obtener más información, consulte la [API de actualización de marca de característica](https://launchdarkly.com/docs/api/feature-flags/patch-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagarchive-example">
+```yaml
+name: archiveFeatureFlag
+description: Archive a feature flag after a successful rollout
+steps:
+  - name: archiveFlag
+    type: action
+    action: launchDarkly.flag.archive
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      featureFlagName: new-checkout
+      comment: Archived by cleanup workflow
+      selectors:
+        - name: archived
+          expression: ".responseBody | fromjson.archived"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Copiar la configuración de la marca [#flag-copy]
+
+**Identificador de acción:** `launchDarkly.flag.copy`
+
+Copia la configuración de una marca de característica de un entorno a otro dentro del mismo proyecto.
+
+<Callout variant="important">
+La copia de la configuración de marcas es una característica del plan Enterprise de LaunchDarkly. En cualquier otro plan, LaunchDarkly rechaza la solicitud y la acción falla.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-flagcopy-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-flagcopy-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-flagcopy-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-flagcopy-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`sourceEnvironmentKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Entorno desde el cual copiar la configuración. Por ejemplo, `staging`.
+</td>
+</tr>
+
+<tr>
+<td>
+`targetEnvironmentKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Entorno al cual copiar la configuración. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`sourceCurrentVersion`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Versión esperada de la marca del entorno de origen. La copia falla si el origen ha cambiado desde entonces. Por ejemplo, `12`.
+</td>
+</tr>
+
+<tr>
+<td>
+`targetCurrentVersion`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** Versión esperada de la marca del entorno objetivo. La copia falla si el objetivo ha cambiado desde entonces. Por ejemplo, `7`.
+</td>
+</tr>
+
+<tr>
+<td>
+`includedActions`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Copie solo estas partes de la marca (por ejemplo, `updateOn`, `updateRules`, `updateFallthrough`, `updateOffVariation`, `updatePrerequisites`, `updateTargets`). No se puede combinar con `excludedActions`.
+</td>
+</tr>
+
+<tr>
+<td>
+`excludedActions`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Copie todo excepto estas partes. No se puede combinar con `includedActions`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "flagKey", "expression": ".responseBody | fromjson.key"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagcopy-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo es la representación de la marca actualizada. Para obtener más información, consulte la [API de copia de marca de característica](https://launchdarkly.com/docs/api/feature-flags/copy-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-flagcopy-example">
+```yaml
+name: copyFlagToProduction
+description: Copy flag settings from staging to production
+steps:
+  - name: copyFlag
+    type: action
+    action: launchDarkly.flag.copy
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      featureFlagName: new-checkout
+      sourceEnvironmentKey: staging
+      targetEnvironmentKey: production
+      comment: Promoted by release workflow
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Obtener estado del indicador [#flagstatus-get]
+
+**Identificador de acción:** `launchDarkly.flagStatus.get`
+
+Obtiene el estado de una marca de característica en un entorno. Los estados posibles son `new`, `active`, `inactive` y `launched`.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-fsget-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-fsget-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-fsget-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-fsget-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "status", "expression": ".responseBody | fromjson.name"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-fsget-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `name` (String: `new`, `active`, `inactive` o `launched`) y `lastRequested` (String o null). Para obtener más información, consulte la [API para obtener el estado del indicador de característica](https://launchdarkly.com/docs/api/feature-flags/get-feature-flag-status).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-fsget-example">
+```yaml
+name: checkFlagStatus
+description: Get the status of a feature flag in production
+steps:
+  - name: getFlagStatus
+    type: action
+    action: launchDarkly.flagStatus.get
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      selectors:
+        - name: status
+          expression: ".responseBody | fromjson.name"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Enumerar estados de marcas [#flagstatus-list]
+
+**Identificador de acción:** `launchDarkly.flagStatus.list`
+
+Lista el estado de cada marca de característica en un entorno.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-fslist-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-fslist-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-fslist-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-fslist-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "statuses", "expression": ".responseBody | fromjson.items"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-fslist-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items` (matriz, cada uno con `name` y `lastRequested`). Para obtener más información, consulte la [API de obtención de estados de marca de característica](https://launchdarkly.com/docs/api/feature-flags/get-feature-flag-statuses).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-fslist-example">
+```yaml
+name: listFlagStatuses
+description: List the status of every flag in an environment
+steps:
+  - name: listStatuses
+    type: action
+    action: launchDarkly.flagStatus.list
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      selectors:
+        - name: statuses
+          expression: ".responseBody | fromjson.items"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Obtener implementación [#rollout-get]
+
+**Identificador de acción:** `launchDarkly.rollout.get`
+
+Obtiene la regla predeterminada (de respaldo) de una marca de característica para un entorno, incluida su implementación porcentual. La implementación se encuentra en `environments.<env>.fallthrough` del cuerpo de la respuesta.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-rollget-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-rollget-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-rollget-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-rollget-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "fallthrough", "expression": ".responseBody | fromjson.environments.production.fallthrough"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-rollget-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). La implementación se encuentra en `environments.<env>.fallthrough.rollout`. Para obtener más información, consulte la [API de obtención de marca de característica](https://launchdarkly.com/docs/api/feature-flags/get-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-rollget-example">
+```yaml
+name: getRolloutConfig
+description: Get the current rollout percentage for a flag
+steps:
+  - name: getRollout
+    type: action
+    action: launchDarkly.rollout.get
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      selectors:
+        - name: fallthrough
+          expression: ".responseBody | fromjson.environments.production.fallthrough"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Actualizar implementación [#rollout-update]
+
+**Identificador de acción:** `launchDarkly.rollout.update`
+
+Actualiza la implementación porcentual de la regla de respaldo de un indicador de característica en un entorno. Los pesos de implementación están en milésimas de porcentaje y deben sumar 100 000.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-rollupdate-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-rollupdate-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-rollupdate-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-rollupdate-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`rolloutWeights`
+</td>
+
+<td>
+Mapa
+</td>
+
+<td>
+**Requerido.** Mapa de ID de variación al peso en milésimas de porcentaje. Los pesos deben sumar 100 000 (que representa el 100 %). Conversiones comunes: 10 % = 10 000, 25 % = 25 000, 50 % = 50 000, 100 % = 100 000. Utilice los ID de variación de un paso `flag.create` o `flag.get` anterior. Por ejemplo, `{"<trueVariationId>": 10000, "<falseVariationId>": 90000}` establece una implementación del 10 % para la variación verdadera.
+</td>
+</tr>
+
+<tr>
+<td>
+`rolloutContextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Tipo de contexto por el cual agrupar. Por ejemplo, `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`rolloutBucketBy`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Atributo de contexto por el cual agrupar. Por ejemplo, `key`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "fallthrough", "expression": ".responseBody | fromjson.environments.production.fallthrough"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-rollupdate-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo es la representación de la marca actualizada. Para obtener más información, consulte la [API de actualización de marca de característica](https://launchdarkly.com/docs/api/feature-flags/patch-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-rollupdate-example">
+```yaml
+name: setTenPercentRollout
+description: Ramp a flag to 10% in production using variation IDs from a prior step
+steps:
+  - name: updateRollout
+    type: action
+    action: launchDarkly.rollout.update
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      rolloutWeights: '${{ {(.steps.createFlag.outputs.trueVariationId): 10000, (.steps.createFlag.outputs.falseVariationId): 90000} }}'
+      comment: 10% rollout from release workflow
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Agregar objetivos de contexto [#contexttarget-add]
+
+**Identificador de acción:** `launchDarkly.contextTarget.add`
+
+Agrega claves de contexto a los objetivos individuales de un indicador de característica para que siempre reciban una variación determinada, independientemente del porcentaje de implementación.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-ctadd-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-ctadd-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-ctadd-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-ctadd-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto. Por ejemplo, `my-project`.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica. Por ejemplo, `new-checkout`.
+</td>
+</tr>
+
+<tr>
+<td>
+`variationId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** El ID de la variación (el `_id` de una entrada en la lista `variations` de la marca). Por ejemplo, `d9a1fdf9-94d5-4679-a5cd-6b46ac143ed8`.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKeys`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Requerido.** Claves de contexto para agregar. Por ejemplo, `["beta-user-1", "beta-user-2"]`.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Tipo de contexto al que pertenecen las claves. El valor predeterminado es `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "targets", "expression": ".responseBody | fromjson.environments.production.contextTargets"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-ctadd-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo es la representación de la marca actualizada. Para obtener más información, consulte la [API de actualización de marca de característica](https://launchdarkly.com/docs/api/feature-flags/patch-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-ctadd-example">
+```yaml
+name: addBetaUsersToFlag
+description: Add beta users to a feature flag's individual targets
+steps:
+  - name: addContextTargets
+    type: action
+    action: launchDarkly.contextTarget.add
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      variationId: ${{ .steps.createFlag.outputs.trueVariationId }}
+      contextKeys:
+        - beta-user-1
+        - beta-user-2
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Eliminar objetivos de contexto [#contexttarget-remove]
+
+**Identificador de acción:** `launchDarkly.contextTarget.remove`
+
+Elimina las claves de contexto de los objetivos individuales de un indicador de característica.
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-ctremove-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-ctremove-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-ctremove-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-ctremove-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica.
+</td>
+</tr>
+
+<tr>
+<td>
+`variationId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** El ID de la variación. Por ejemplo, `d9a1fdf9-94d5-4679-a5cd-6b46ac143ed8`.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKeys`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Requerido.** Claves de contexto para eliminar. Por ejemplo, `["beta-user-1", "beta-user-2"]`.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Tipo de contexto al que pertenecen las claves. El valor predeterminado es `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-ctremove-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo es la representación de la marca actualizada. Para obtener más información, consulte la [API de actualización de marca de característica](https://launchdarkly.com/docs/api/feature-flags/patch-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-ctremove-example">
+```yaml
+name: removeBetaUsersFromFlag
+description: Remove beta users from a feature flag's individual targets
+steps:
+  - name: removeContextTargets
+    type: action
+    action: launchDarkly.contextTarget.remove
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      variationId: ${{ .steps.createFlag.outputs.trueVariationId }}
+      contextKeys:
+        - beta-user-1
+        - beta-user-2
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Programar un vencimiento de objetivo de contexto [#contexttargetexpiry-add]
+
+**Identificador de acción:** `launchDarkly.contextTargetExpiry.add`
+
+Programa un objetivo de contexto para que se elimine automáticamente de la segmentación individual de una marca de característica en un momento dado.
+
+<Callout variant="caution">
+El cuerpo de la respuesta identifica el contexto con un campo `userKey` o un par `contextKey`/`contextKind` según la instancia de LaunchDarkly. Escriba selectores para el campo que devuelve la instancia —no asuma uno u otro.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-cteadd-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-cteadd-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-cteadd-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-cteadd-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del contexto cuya segmentación caduca. Por ejemplo, `beta-user-1`.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** El tipo de contexto. El valor predeterminado es `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`variationId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** El ID de la variación. Por ejemplo, `d9a1fdf9-94d5-4679-a5cd-6b46ac143ed8`.
+</td>
+</tr>
+
+<tr>
+<td>
+`expirationDate`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Requerido.** Tiempo Epoch en milisegundos en el que se elimina el objetivo. Por ejemplo, `1792833814467`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta. Por ejemplo, `[{"name": "expiringTargets", "expression": ".responseBody | fromjson.items"}]`.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteadd-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items` (matriz de vencimientos programados), `totalInstructions`, `successfulInstructions` y `failedInstructions`. Cada elemento incluye `_id`, `_version`, `expirationDate`, `variationId` y un campo de identificador de contexto (`userKey` o `contextKey` según la instancia de LaunchDarkly). Para obtener más información, consulte la [API de actualización de objetivos de contexto que vencen](https://launchdarkly.com/docs/api/feature-flags/update-expiring-context-targets-on-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteadd-example">
+```yaml
+name: scheduleContextTargetExpiry
+description: Schedule a beta user to be removed from flag targeting in 24 hours
+steps:
+  - name: addExpiry
+    type: action
+    action: launchDarkly.contextTargetExpiry.add
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      contextKey: beta-user-1
+      variationId: ${{ .steps.createFlag.outputs.trueVariationId }}
+      expirationDate: ${{ ((now * 1000) | floor) + 86400000 }}
+      selectors:
+        - name: expiringTargets
+          expression: ".responseBody | fromjson.items"
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Actualizar un vencimiento de objetivo de contexto [#contexttargetexpiry-update]
+
+**Identificador de acción:** `launchDarkly.contextTargetExpiry.update`
+
+Cambia la hora a la que se elimina un objetivo de contexto programado de una marca de característica.
+
+<Callout variant="caution">
+El cuerpo de la respuesta identifica el contexto con un campo `userKey` o un par `contextKey`/`contextKind` según la instancia de LaunchDarkly. Escriba selectores para el campo que devuelve la instancia —no asuma uno u otro.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-cteupdate-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-cteupdate-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-cteupdate-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-cteupdate-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno. Por ejemplo, `production`.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del contexto cuya segmentación caduca.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** El tipo de contexto. El valor predeterminado es `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`variationId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** El ID de la variación.
+</td>
+</tr>
+
+<tr>
+<td>
+`expirationDate`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Requerido.** Nuevo tiempo epoch en milisegundos en el que se elimina el objetivo.
+</td>
+</tr>
+
+<tr>
+<td>
+`version`
+</td>
+
+<td>
+Entero
+</td>
+
+<td>
+**Opcional.** `_version` actual de la entrada de objetivo que caduca. La actualización falla si el objetivo ha cambiado desde esta versión. Por ejemplo, `1`.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteupdate-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items`, `totalInstructions`, `successfulInstructions` y `failedInstructions`. Cada elemento en `items` incluye `_version` (la nueva versión después de la actualización). Para obtener más información, consulte la [API de actualización de objetivos de contexto que vencen](https://launchdarkly.com/docs/api/feature-flags/update-expiring-context-targets-on-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteupdate-example">
+```yaml
+name: extendContextTargetExpiry
+description: Extend a scheduled context target expiry to 48 hours from now
+steps:
+  - name: updateExpiry
+    type: action
+    action: launchDarkly.contextTargetExpiry.update
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      contextKey: beta-user-1
+      variationId: ${{ .steps.createFlag.outputs.trueVariationId }}
+      expirationDate: ${{ ((now * 1000) | floor) + 172800000 }}
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+## Eliminar un vencimiento de objetivo de contexto [#contexttargetexpiry-remove]
+
+**Identificador de acción:** `launchDarkly.contextTargetExpiry.remove`
+
+Elimina el vencimiento programado de un objetivo de contexto para que permanezca en la marca de característica de forma indefinida.
+
+<Callout variant="caution">
+El cuerpo de la respuesta identifica el contexto con un campo `userKey` o un par `contextKey`/`contextKind` según la instancia de LaunchDarkly. Escriba selectores para el campo que devuelve la instancia —no asuma uno u otro.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="ld-cteremove-inputs">Entradas</TabsBarItem> <TabsBarItem id="ld-cteremove-outputs">Salidas</TabsBarItem> <TabsBarItem id="ld-cteremove-example">Ejemplo</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="ld-cteremove-inputs">
+<table>
+<thead>
+<tr>
+<th>
+Aporte
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`token`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** Token de acceso de LaunchDarkly. Se debe pasar como un secreto.
+</td>
+</tr>
+
+<tr>
+<td>
+`baseUrl`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Host de LaunchDarkly. El valor predeterminado es `https://app.launchdarkly.com`.
+</td>
+</tr>
+
+<tr>
+<td>
+`projectKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del proyecto.
+</td>
+</tr>
+
+<tr>
+<td>
+`env`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del entorno.
+</td>
+</tr>
+
+<tr>
+<td>
+`featureFlagName`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave de la marca de característica.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKey`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** La clave del contexto cuyo vencimiento se eliminará.
+</td>
+</tr>
+
+<tr>
+<td>
+`contextKind`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** El tipo de contexto. El valor predeterminado es `user`.
+</td>
+</tr>
+
+<tr>
+<td>
+`variationId`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Requerido.** El ID de la variación.
+</td>
+</tr>
+
+<tr>
+<td>
+`comment`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+**Opcional.** Comentario registrado en el log de auditoría de la marca.
+</td>
+</tr>
+
+<tr>
+<td>
+`selectors`
+</td>
+
+<td>
+Lista
+</td>
+
+<td>
+**Opcional.** Selectores JQ para extraer campos de la respuesta.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteremove-outputs">
+<table>
+<thead>
+<tr>
+<th>
+Producción
+</th>
+
+<th>
+Tipo
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`success`
+</td>
+
+<td>
+Booleano
+</td>
+
+<td>
+`true` cuando LaunchDarkly devuelve un estado 2xx.
+</td>
+</tr>
+
+<tr>
+<td>
+`response`
+</td>
+
+<td>
+Objeto
+</td>
+
+<td>
+Presente cuando `success` es `true`; `null` en caso de error. Contiene `statusCode` (Int) y `responseBody` (String). El cuerpo incluye `items` (matriz vacía si se elimina correctamente), `totalInstructions`, `successfulInstructions` y `failedInstructions`. Para obtener más información, consulte la [API de actualización de objetivos de contexto que vencen](https://launchdarkly.com/docs/api/feature-flags/update-expiring-context-targets-on-feature-flag).
+</td>
+</tr>
+
+<tr>
+<td>
+`errorMessage`
+</td>
+
+<td>
+Cadena
+</td>
+
+<td>
+Detalle del error si la llamada falló.
+</td>
+</tr>
+</tbody>
+</table>
+</TabsPageItem>
+
+<TabsPageItem id="ld-cteremove-example">
+```yaml
+name: cancelContextTargetExpiry
+description: Cancel a scheduled context target expiry so the user stays targeted
+steps:
+  - name: removeExpiry
+    type: action
+    action: launchDarkly.contextTargetExpiry.remove
+    version: '1'
+    inputs:
+      token: ${{ :secrets:launchDarklyApiToken }}
+      projectKey: my-project
+      env: production
+      featureFlagName: new-checkout
+      contextKey: beta-user-1
+      variationId: ${{ .steps.createFlag.outputs.trueVariationId }}
+    next: end
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
