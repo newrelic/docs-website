@@ -1,0 +1,263 @@
+---
+title: Install and configure NRDOT to monitor HAProxy on Kubernetes (manifest)
+metaDescription: "Install and configure the NRDOT collector with Kubernetes manifests to automatically discover and monitor HAProxy pods in Kubernetes and send data to New Relic."
+tags:
+  - OpenTelemetry
+  - HAProxy
+  - NRDOT
+  - Kubernetes
+  - Manifest
+freshnessValidatedDate: 2026-12-01
+contentType: onboarding-install
+audience: [human, ai]
+surface: [cli]
+integration: haproxy
+flow:
+  prev: /docs/opentelemetry/integrations/haproxy/introduction
+  next: null
+stepTTFV: 10m
+---
+
+Use this guide to install the NRDOT collector with Kubernetes manifests and configure it to monitor HAProxy running as pods in your Kubernetes cluster. The collector automatically discovers your HAProxy pods by label, collects their metrics, and sends them to New Relic, so you don't need to configure each instance. To monitor HAProxy on Linux servers or VMs, see the [self-hosted install pages](/docs/opentelemetry/integrations/haproxy/install-configure/self-hosted/nrdot).
+
+## Compatibility and requirements [#requirements]
+
+### Supported
+- HAProxy running as pods in a Kubernetes cluster
+
+### You need
+- A New Relic [license key](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key)
+- HAProxy pods with the [stats endpoint enabled](https://www.haproxy.com/documentation/haproxy-configuration-manual/latest/#4-stats%20enable) (typically on port 8404), bound to all interfaces
+- A label on each HAProxy pod for discovery (for example, `app: haproxy`)
+- `kubectl` access to the cluster
+
+<Steps>
+
+<Step>
+
+## Install the NRDOT collector [#install]
+
+Install the NRDOT collector on your cluster by following the [Kubernetes OpenTelemetry manifest installation](/docs/kubernetes-pixie/k8s-otel/install/#manifest-install). Keep the `rendered` directory with your manifests, because the next steps edit those files. Then return to this page to configure the collector for HAProxy.
+
+</Step>
+
+<Step>
+
+## Update the collector image [#image]
+
+In the [`deployment.yaml`](https://github.com/newrelic/helm-charts/blob/master/charts/nr-k8s-otel-collector/examples/k8s/rendered/deployment.yaml) file in your local `rendered` directory, update the image to:
+
+```yaml
+image: newrelic/nrdot-collector:latest
+```
+
+</Step>
+
+<Step>
+
+## Mount the host machine ID [#machine-id]
+
+Mount the host's `/etc/machine-id` into the collector container by adding these to the deployment spec:
+
+```yaml
+volumeMounts:
+  - name: machine-id
+    mountPath: /etc/machine-id
+    readOnly: true
+volumes:
+  - name: machine-id
+    hostPath:
+      path: /etc/machine-id
+      type: File
+```
+
+<Callout variant="important">
+Entity synthesis needs the `host.id` resource attribute. The `resourcedetection` processor reads `/etc/machine-id` to populate it. Without this volume mount, the collector doesn't set `host.id`, and New Relic doesn't create entities.
+</Callout>
+
+</Step>
+
+<Step>
+
+## Configure the collector [#configure]
+
+Replace the content in [`deployment-configmap.yaml`](https://github.com/newrelic/helm-charts/blob/master/charts/nr-k8s-otel-collector/examples/k8s/rendered/deployment-configmap.yaml) under `deployment-config.yaml: |` with:
+
+```yaml
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  k8s_observer:
+    auth_type: serviceAccount
+    observe_pods: true
+    observe_nodes: false
+
+receivers:
+  receiver_creator/haproxy:
+    watch_observers: [k8s_observer]
+    receivers:
+      haproxy:
+        rule: type == "pod" && labels["app"] == "haproxy"
+        config:
+          endpoint: 'http://`endpoint`:8404/stats'
+          collection_interval: 30s
+
+processors:
+  resourcedetection:
+    detectors: [env, system]
+    system:
+      resource_attributes:
+        host.name:
+          enabled: true
+        host.id:
+          enabled: true
+        os.type:
+          enabled: true
+
+  batch:
+    send_batch_max_size: 1000
+    timeout: 30s
+    send_batch_size: 800
+
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+
+  resource/cluster:
+    attributes:
+      - key: k8s.cluster.name
+        value: "<YOUR_CLUSTER_NAME>"
+        action: insert
+
+  transform/haproxy:
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["haproxy.display.name"], Concat([
+              "server",
+              "k8s",
+              attributes["k8s.cluster.name"],
+              attributes["k8s.namespace.name"],
+              "pod",
+              attributes["k8s.pod.name"],
+              "haproxy",
+              "8404"
+            ], ":"))
+
+  transform/metadata_nullify:
+    metric_statements:
+      - context: metric
+        statements:
+          - set(description, "")
+          - set(unit, "")
+
+exporters:
+  otlp_http/newrelic:
+    endpoint: "<YOUR_NEWRELIC_OTLP_ENDPOINT>"
+    headers:
+      api-key: ${env:NR_LICENSE_KEY}
+
+service:
+  extensions: [health_check, k8s_observer]
+  pipelines:
+    metrics/haproxy:
+      receivers: [receiver_creator/haproxy]
+      processors: [resourcedetection, batch, resource/cluster, transform/haproxy, transform/metadata_nullify, memory_limiter]
+      exporters: [otlp_http/newrelic]
+```
+
+### Configuration parameters
+
+The following table describes the key configuration parameters:
+
+<table>
+<thead>
+  <tr>
+    <th>Parameter</th>
+    <th>Description</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td>`labels["app"] == "haproxy"`</td>
+    <td>Pod label selector used to discover HAProxy pods. Update the rule to match your pod labels.</td>
+  </tr>
+  <tr>
+    <td>`<YOUR_PORT_NUMBER>`</td>
+    <td>The port where HAProxy exposes its stats endpoint.</td>
+  </tr>
+  <tr>
+    <td>`<YOUR_CLUSTER_NAME>`</td>
+    <td>Your Kubernetes cluster name, used to identify the cluster in New Relic.</td>
+  </tr>
+  <tr>
+    <td>`<YOUR_NEWRELIC_OTLP_ENDPOINT>`</td>
+    <td>Your New Relic OTLP endpoint. For more information, refer to [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp).</td>
+  </tr>
+</tbody>
+</table>
+
+</Step>
+
+<Step>
+
+## Apply the changes [#apply]
+
+Delete the DaemonSet and kube-state-metrics deployment, which HAProxy-only monitoring doesn't need:
+
+```bash
+kubectl delete daemonset nr-k8s-otel-collector-daemonset -n newrelic
+kubectl delete deployment nr-k8s-otel-collector-kube-state-metrics -n newrelic
+```
+
+Restart the collector deployment to apply your changes:
+
+```bash
+kubectl rollout restart deployment nr-k8s-otel-collector-deployment -n newrelic
+```
+
+</Step>
+
+<Step>
+
+## Find and use your data
+
+Within 5 minutes of applying the configuration, find your HAProxy monitoring data in New Relic:
+
+- HAProxy metrics in New Relic. Run this query:
+
+    ```sql
+    FROM Metric SELECT uniques(metricName)
+    WHERE metricName LIKE 'haproxy.%'
+    SINCE 10 minutes ago
+    ```
+
+- One address for each HAProxy pod. Run this query:
+
+    ```sql
+    FROM Metric SELECT uniques(haproxy.addr)
+    WHERE metricName LIKE 'haproxy.%'
+    SINCE 10 minutes ago
+    ```
+
+- Your HAProxy instances as entities. Go to <DNT>**[one.newrelic.com > All Entities](https://onenr.io/0vwBgJAW8Rp)**</DNT>. Search for your HAProxy entities by name or filter by entity type `HAPROXYINSTANCE`. Select an entity to open its summary page with golden metrics (sessions per second, requests per second, and connection errors).
+
+If you don't see data within 5 minutes, see [HAProxy troubleshooting](/docs/opentelemetry/integrations/haproxy/troubleshooting#kubernetes-troubleshooting).
+
+After setting up HAProxy monitoring, you can:
+
+- [Create custom dashboards](/docs/query-your-data/explore-query-data/dashboards/introduction-dashboards/) to visualize your HAProxy metrics
+- [Set up alerts](/docs/alerts/create-alert/create-alert-condition/alert-conditions/) for backend health and error thresholds
+- [Explore your data](/docs/nrql/get-started/introduction-nrql-new-relics-query-language) using New Relic query capabilities
+
+</Step>
+
+</Steps>
+
+## Related articles [#related-articles]
+
+- [Advanced configuration](/docs/opentelemetry/integrations/haproxy/advanced-configuration)
+- [HAProxy metrics reference](/docs/opentelemetry/integrations/haproxy/metrics-reference)
+- [HAProxy distributed tracing](/docs/opentelemetry/integrations/haproxy/distributed-tracing)
+- [HAProxy troubleshooting](/docs/opentelemetry/integrations/haproxy/troubleshooting)

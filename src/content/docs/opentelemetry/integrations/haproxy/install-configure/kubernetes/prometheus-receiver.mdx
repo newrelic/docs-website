@@ -1,0 +1,574 @@
+---
+title: Monitor HAProxy on Kubernetes with the Prometheus receiver
+metaDescription: "Use the Prometheus receiver to collect metrics from the HAProxy built-in Prometheus endpoint on Kubernetes with NRDOT or OpenTelemetry Collector Contrib."
+tags:
+  - OpenTelemetry
+  - HAProxy
+  - Prometheus
+  - Kubernetes
+freshnessValidatedDate: 2026-12-01
+contentType: onboarding-install
+audience: [human, ai]
+surface: [cli]
+integration: haproxy
+flow:
+  prev: /docs/opentelemetry/integrations/haproxy/introduction
+  next: null
+stepTTFV: 10m
+---
+
+Use this guide if your HAProxy pods already expose a Prometheus `/metrics` endpoint (HAProxy 2.0 or later) and you want to reuse it instead of connecting to the HAProxy stats endpoint. This page configures NRDOT or OpenTelemetry Collector Contrib with the Prometheus receiver, deployed with Helm, to discover your HAProxy pods and send their metrics to New Relic. If you don't expose the Prometheus endpoint, use the [NRDOT](/docs/opentelemetry/integrations/haproxy/install-configure/kubernetes/nrdot-helm-install) or [OpenTelemetry Collector Contrib](/docs/opentelemetry/integrations/haproxy/install-configure/kubernetes/otel-collector-contrib-helm-install) pages instead. To monitor HAProxy running on Linux servers or VMs, see the [self-hosted install pages](/docs/opentelemetry/integrations/haproxy/install-configure/self-hosted/prometheus-receiver).
+
+## Compatibility and requirements [#requirements]
+
+### Supported
+- HAProxy 2.0 or later with the built-in Prometheus endpoint enabled
+- HAProxy running as pods in a Kubernetes cluster
+
+### You need
+Before you begin, make sure you have:
+- A New Relic [license key](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key)
+- HAProxy pods with the [stats endpoint enabled](https://www.haproxy.com/documentation/haproxy-configuration-manual/latest/#4-stats%20enable) (typically on port 8404), bound to all interfaces
+- A named `metrics` port on each HAProxy pod
+- A label on each HAProxy pod for discovery (for example, `app: haproxy`)
+- Helm 3.x
+- The base [Kubernetes OpenTelemetry Helm installation](/docs/kubernetes-pixie/k8s-otel/install/#helm-install) completed (NRDOT only)
+
+<Steps>
+
+<Step>
+
+## Enable the HAProxy Prometheus endpoint [#prometheus-endpoint]
+
+Your HAProxy configuration must include a frontend that serves Prometheus metrics:
+
+```text
+frontend stats
+  bind *:8404
+  http-request use-service prometheus-exporter if { path /metrics }
+```
+
+Your HAProxy pods must also expose a named port for the metrics endpoint:
+
+```yaml
+ports:
+  - name: metrics
+    containerPort: 8404
+```
+
+<Callout variant="important">
+The Prometheus endpoint requires HAProxy 2.0 or later. If you're running an earlier version, use the [NRDOT](/docs/opentelemetry/integrations/haproxy/install-configure/kubernetes/nrdot-helm-install) or [OpenTelemetry Collector Contrib](/docs/opentelemetry/integrations/haproxy/install-configure/kubernetes/otel-collector-contrib-helm-install) page instead.
+</Callout>
+
+</Step>
+
+<Step>
+
+## Configure the collector [#configure]
+
+Choose the collector you want to use, then add its configuration.
+
+### Configure NRDOT [#configure-nrdot]
+
+Add the following sections under [`deployment.configMap.extraConfig`](https://github.com/newrelic/helm-charts/blob/master/charts/nr-k8s-otel-collector/values.yaml) in your `values.yaml`:
+
+<Callout variant="important">
+In `deployment.configMap.extraConfig`, define `pipelines:` at the root level, not nested under `service:`. The Helm chart template maps `extraConfig.pipelines` into `service.pipelines`, and `extraConfig.service.extensions` into `service.extensions`.
+</Callout>
+
+Add the following extensions:
+```yaml
+extensions:
+  k8s_observer:
+    auth_type: serviceAccount
+    observe_pods: true
+    observe_nodes: false
+```
+
+Add the following environment variables under `deployment.envs`:
+```yaml
+deployment:
+  envs:
+    - name: OTEL_RESOURCE_ATTRIBUTES
+      value: "host.id=$(KUBE_NODE_NAME)"
+```
+
+<Callout variant="important">
+Entity synthesis needs the `host.id` resource attribute. The `resourcedetection` processor reads `OTEL_RESOURCE_ATTRIBUTES` to populate it. The Helm chart already sets `KUBE_NODE_NAME` from the Kubernetes Downward API.
+</Callout>
+
+Add the following receivers:
+```yaml
+receivers:
+  receiver_creator/haproxy_prom:
+    watch_observers: [k8s_observer]
+    receivers:
+      prometheus:
+        rule: type == "port" && pod.labels["app"] == "haproxy" && port == 8404
+        config:
+          config:
+            scrape_configs:
+              - job_name: haproxy_prom
+                metrics_path: /metrics
+                scrape_interval: 30s
+                static_configs:
+                  - targets:
+                      - '`endpoint`'
+        resource_attributes:
+          haproxy.addr: 'http://`endpoint`/metrics'
+```
+
+Add the following processors:
+```yaml
+processors:
+  resourcedetection:
+    detectors: [env]
+
+  filter/haproxy:
+    metrics:
+      include:
+        match_type: regexp
+        metric_names:
+          - "haproxy_frontend_bytes_in_total"
+          - "haproxy_frontend_bytes_out_total"
+          - "haproxy_frontend_requests_denied_total"
+          - "haproxy_frontend_request_errors_total"
+          - "haproxy_frontend_http_requests_total"
+          - "haproxy_frontend_current_sessions"
+          - "haproxy_frontend_max_session_rate"
+          - "haproxy_frontend_http_requests_rate_max"
+          - "haproxy_frontend_connections_rate_max"
+          - "haproxy_backend_bytes_in_total"
+          - "haproxy_backend_bytes_out_total"
+          - "haproxy_backend_connection_errors_total"
+          - "haproxy_backend_http_requests_total"
+          - "haproxy_backend_current_sessions"
+          - "haproxy_backend_max_session_rate"
+          - "haproxy_backend_current_queue"
+          - "haproxy_server_bytes_in_total"
+          - "haproxy_server_bytes_out_total"
+          - "haproxy_server_connection_errors_total"
+          - "haproxy_server_current_sessions"
+          - "haproxy_server_max_session_rate"
+          - "haproxy_server_current_queue"
+
+  transform/add_labels:
+    metric_statements:
+      - context: datapoint
+        statements:
+          - set(attributes["haproxy.service_name"], "FRONTEND") where IsMatch(metric.name, "^haproxy_frontend_.*")
+          - set(attributes["haproxy.service_name"], "BACKEND") where IsMatch(metric.name, "^haproxy_backend_.*")
+          - set(attributes["haproxy.service_name"], attributes["server"]) where IsMatch(metric.name, "^haproxy_server_.*")
+          - set(attributes["haproxy.proxy_name"], attributes["proxy"]) where attributes["proxy"] != nil
+          - delete_key(attributes, "proxy") where attributes["proxy"] != nil
+          - delete_key(attributes, "server") where attributes["server"] != nil
+
+  metricstransform/rename:
+    transforms:
+      - include: haproxy_frontend_bytes_in_total
+        action: update
+        new_name: haproxy.bytes.input
+      - include: haproxy_backend_bytes_in_total
+        action: update
+        new_name: haproxy.bytes.input
+      - include: haproxy_server_bytes_in_total
+        action: update
+        new_name: haproxy.bytes.input
+      - include: haproxy_frontend_bytes_out_total
+        action: update
+        new_name: haproxy.bytes.output
+      - include: haproxy_backend_bytes_out_total
+        action: update
+        new_name: haproxy.bytes.output
+      - include: haproxy_server_bytes_out_total
+        action: update
+        new_name: haproxy.bytes.output
+      - include: haproxy_backend_connection_errors_total
+        action: update
+        new_name: haproxy.connections.errors
+      - include: haproxy_server_connection_errors_total
+        action: update
+        new_name: haproxy.connections.errors
+      - include: haproxy_frontend_requests_denied_total
+        action: update
+        new_name: haproxy.requests.denied
+      - include: haproxy_frontend_request_errors_total
+        action: update
+        new_name: haproxy.requests.errors
+      - include: haproxy_frontend_http_requests_total
+        action: update
+        new_name: haproxy.requests.total
+      - include: haproxy_backend_http_requests_total
+        action: update
+        new_name: haproxy.requests.total
+      - include: haproxy_backend_current_queue
+        action: update
+        new_name: haproxy.requests.queued
+      - include: haproxy_server_current_queue
+        action: update
+        new_name: haproxy.requests.queued
+      - include: haproxy_frontend_current_sessions
+        action: update
+        new_name: haproxy.sessions.count
+      - include: haproxy_backend_current_sessions
+        action: update
+        new_name: haproxy.sessions.count
+      - include: haproxy_server_current_sessions
+        action: update
+        new_name: haproxy.sessions.count
+      - include: haproxy_frontend_http_requests_rate_max
+        action: update
+        new_name: haproxy.requests.rate
+      - include: haproxy_frontend_connections_rate_max
+        action: update
+        new_name: haproxy.connections.rate
+      - include: haproxy_frontend_max_session_rate
+        action: update
+        new_name: haproxy.sessions.rate
+      - include: haproxy_backend_max_session_rate
+        action: update
+        new_name: haproxy.sessions.rate
+      - include: haproxy_server_max_session_rate
+        action: update
+        new_name: haproxy.sessions.rate
+
+  resource/cluster:
+    attributes:
+      - key: k8s.cluster.name
+        value: "<YOUR_CLUSTER_NAME>"
+        action: insert
+
+  transform/haproxy:
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["haproxy.display.name"], Concat(["server", "k8s", attributes["k8s.cluster.name"], attributes["k8s.namespace.name"], "pod", attributes["k8s.pod.name"], "haproxy", "8404"], ":"))
+
+  transform/metadata_nullify:
+    metric_statements:
+      - context: metric
+        statements:
+          - set(description, "")
+          - set(unit, "")
+```
+
+Add the following service extensions:
+```yaml
+service:
+  extensions: [k8s_observer]
+```
+
+Add the following pipelines:
+```yaml
+pipelines:
+  metrics/haproxy_prom:
+    receivers: [receiver_creator/haproxy_prom]
+    processors: [resourcedetection, filter/haproxy, transform/add_labels, metricstransform/rename, resource/cluster, batch, transform/haproxy, transform/metadata_nullify, memory_limiter]
+    exporters: [otlp_http/newrelic]
+```
+
+### Configure OpenTelemetry Collector Contrib [#configure-contrib]
+
+Create a `values.yaml` file with the Prometheus receiver configuration:
+
+```yaml
+mode: deployment
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+
+clusterRole:
+  create: true
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "nodes"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["apps"]
+      resources: ["replicasets"]
+      verbs: ["get", "list", "watch"]
+
+extraVolumes:
+  - name: machine-id
+    hostPath:
+      path: /etc/machine-id
+      type: File
+
+extraVolumeMounts:
+  - name: machine-id
+    mountPath: /etc/machine-id
+    readOnly: true
+
+config:
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+    k8s_observer:
+      auth_type: serviceAccount
+      observe_pods: true
+      observe_nodes: false
+
+  receivers:
+    receiver_creator/haproxy_prom:
+      watch_observers: [k8s_observer]
+      receivers:
+        prometheus:
+          rule: type == "port" && pod.labels["app"] == "haproxy" && port == 8404
+          config:
+            config:
+              scrape_configs:
+                - job_name: haproxy_prom
+                  metrics_path: /metrics
+                  scrape_interval: 30s
+                  static_configs:
+                    - targets:
+                        - '`endpoint`'
+          resource_attributes:
+            haproxy.addr: 'http://`endpoint`/metrics'
+
+  processors:
+    resourcedetection:
+      detectors: [env, system]
+      system:
+        resource_attributes:
+          host.name:
+            enabled: true
+          host.id:
+            enabled: true
+          os.type:
+            enabled: true
+
+    filter/haproxy:
+      metrics:
+        include:
+          match_type: regexp
+          metric_names:
+            - "haproxy_frontend_bytes_in_total"
+            - "haproxy_frontend_bytes_out_total"
+            - "haproxy_frontend_requests_denied_total"
+            - "haproxy_frontend_request_errors_total"
+            - "haproxy_frontend_http_requests_total"
+            - "haproxy_frontend_current_sessions"
+            - "haproxy_frontend_max_session_rate"
+            - "haproxy_backend_bytes_in_total"
+            - "haproxy_backend_bytes_out_total"
+            - "haproxy_backend_connection_errors_total"
+            - "haproxy_backend_http_requests_total"
+            - "haproxy_backend_current_sessions"
+            - "haproxy_backend_max_session_rate"
+            - "haproxy_backend_current_queue"
+            - "haproxy_server_bytes_in_total"
+            - "haproxy_server_bytes_out_total"
+            - "haproxy_server_connection_errors_total"
+            - "haproxy_server_current_sessions"
+            - "haproxy_server_max_session_rate"
+            - "haproxy_server_current_queue"
+
+    transform/add_labels:
+      metric_statements:
+        - context: datapoint
+          statements:
+            - set(attributes["haproxy.service_name"], "FRONTEND") where IsMatch(metric.name, "^haproxy_frontend_.*")
+            - set(attributes["haproxy.service_name"], "BACKEND") where IsMatch(metric.name, "^haproxy_backend_.*")
+            - set(attributes["haproxy.service_name"], attributes["server"]) where IsMatch(metric.name, "^haproxy_server_.*")
+            - set(attributes["haproxy.proxy_name"], attributes["proxy"]) where attributes["proxy"] != nil
+            - delete_key(attributes, "proxy") where attributes["proxy"] != nil
+            - delete_key(attributes, "server") where attributes["server"] != nil
+
+    metricstransform/rename:
+      transforms:
+        - include: haproxy_frontend_bytes_in_total
+          action: update
+          new_name: haproxy.bytes.input
+        - include: haproxy_backend_bytes_in_total
+          action: update
+          new_name: haproxy.bytes.input
+        - include: haproxy_server_bytes_in_total
+          action: update
+          new_name: haproxy.bytes.input
+        - include: haproxy_frontend_bytes_out_total
+          action: update
+          new_name: haproxy.bytes.output
+        - include: haproxy_backend_bytes_out_total
+          action: update
+          new_name: haproxy.bytes.output
+        - include: haproxy_server_bytes_out_total
+          action: update
+          new_name: haproxy.bytes.output
+        - include: haproxy_backend_connection_errors_total
+          action: update
+          new_name: haproxy.connections.errors
+        - include: haproxy_server_connection_errors_total
+          action: update
+          new_name: haproxy.connections.errors
+        - include: haproxy_frontend_requests_denied_total
+          action: update
+          new_name: haproxy.requests.denied
+        - include: haproxy_frontend_request_errors_total
+          action: update
+          new_name: haproxy.requests.errors
+        - include: haproxy_frontend_http_requests_total
+          action: update
+          new_name: haproxy.requests.total
+        - include: haproxy_backend_http_requests_total
+          action: update
+          new_name: haproxy.requests.total
+        - include: haproxy_backend_current_queue
+          action: update
+          new_name: haproxy.requests.queued
+        - include: haproxy_server_current_queue
+          action: update
+          new_name: haproxy.requests.queued
+        - include: haproxy_frontend_current_sessions
+          action: update
+          new_name: haproxy.sessions.count
+        - include: haproxy_backend_current_sessions
+          action: update
+          new_name: haproxy.sessions.count
+        - include: haproxy_server_current_sessions
+          action: update
+          new_name: haproxy.sessions.count
+        - include: haproxy_frontend_max_session_rate
+          action: update
+          new_name: haproxy.sessions.rate
+        - include: haproxy_backend_max_session_rate
+          action: update
+          new_name: haproxy.sessions.rate
+        - include: haproxy_server_max_session_rate
+          action: update
+          new_name: haproxy.sessions.rate
+
+    resource/cluster:
+      attributes:
+        - key: k8s.cluster.name
+          value: "<YOUR_CLUSTER_NAME>"
+          action: insert
+
+    batch:
+      send_batch_size: 1024
+      timeout: 30s
+
+    memory_limiter:
+      check_interval: 1s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+
+    transform/haproxy:
+      metric_statements:
+        - context: resource
+          statements:
+            - set(attributes["haproxy.display.name"], Concat(["server", "k8s", attributes["k8s.cluster.name"], attributes["k8s.namespace.name"], "pod", attributes["k8s.pod.name"], "haproxy", "8404"], ":"))
+
+    transform/metadata_nullify:
+      metric_statements:
+        - context: metric
+          statements:
+            - set(description, "")
+            - set(unit, "")
+
+  exporters:
+    otlp_http/newrelic:
+      endpoint: "<YOUR_NEWRELIC_OTLP_ENDPOINT>"
+      headers:
+        api-key: "<YOUR_NEW_RELIC_LICENSE_KEY>"
+
+  service:
+    extensions: [health_check, k8s_observer]
+    pipelines:
+      metrics/haproxy_prom:
+        receivers: [receiver_creator/haproxy_prom]
+        processors: [resourcedetection, filter/haproxy, transform/add_labels, metricstransform/rename, resource/cluster, batch, transform/haproxy, transform/metadata_nullify, memory_limiter]
+        exporters: [otlp_http/newrelic]
+```
+
+<Callout variant="important">
+Entity synthesis needs the `/etc/machine-id` volume mount. The `resourcedetection` processor reads this file to populate the `host.id` resource attribute. Without it, New Relic doesn't create entities.
+</Callout>
+
+### Configuration parameters [#configuration-parameters]
+
+The following table describes the key configuration parameters for both collectors:
+
+| Parameter | Description |
+| --- | --- |
+| `labels["app"] == "haproxy"` | Pod label selector used to discover HAProxy pods. Update the rule to match your pod labels. |
+| `<YOUR_PORT_NUMBER>` | The port where HAProxy exposes its Prometheus endpoint. |
+| `<YOUR_CLUSTER_NAME>` | Your Kubernetes cluster name, used to identify the cluster in New Relic. |
+| `<YOUR_NEWRELIC_OTLP_ENDPOINT>` | Your New Relic OTLP endpoint. For more information, refer to [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp). Used by OpenTelemetry Collector Contrib only. |
+| `<YOUR_NEW_RELIC_LICENSE_KEY>` | Your New Relic ingest license key. Used by OpenTelemetry Collector Contrib only. |
+| `scrape_interval` | How often to scrape Prometheus metrics. The default is `30s`. |
+
+</Step>
+
+<Step>
+
+## Deploy the collector with Helm [#deploy]
+
+Run the command for the collector you configured.
+
+### Deploy NRDOT [#deploy-nrdot]
+
+Upgrade your existing release with the `values.yaml` that contains the HAProxy configuration. The `--reuse-values` flag keeps your current settings, so the collector only picks up the HAProxy changes.
+
+```bash
+helm upgrade nr-k8s-otel-collector newrelic/nr-k8s-otel-collector \
+  --namespace newrelic \
+  --reuse-values \
+  -f values.yaml
+```
+
+### Deploy OpenTelemetry Collector Contrib [#deploy-contrib]
+
+Install the collector with the upstream OpenTelemetry Helm chart:
+
+```bash
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+helm repo update
+helm upgrade --install haproxy-prom-collector open-telemetry/opentelemetry-collector \
+  -f values.yaml \
+  -n newrelic --create-namespace
+```
+
+</Step>
+
+<Step>
+
+## Find and use your data
+
+Within 5 minutes of applying the configuration, find your HAProxy monitoring data in New Relic:
+
+- HAProxy metrics in New Relic. Run this query:
+
+    ```sql
+    FROM Metric SELECT uniques(metricName)
+    WHERE metricName LIKE 'haproxy.%'
+    SINCE 10 minutes ago
+    ```
+
+- One address for each HAProxy pod. Run this query:
+
+    ```sql
+    FROM Metric SELECT uniques(haproxy.addr)
+    WHERE metricName LIKE 'haproxy.%'
+    SINCE 10 minutes ago
+    ```
+
+- HAProxy instances listed as entities. To view them, go to <DNT>**[one.newrelic.com > All Entities](https://onenr.io/0BR6qW0MpwO)**</DNT>, then search by name or filter by entity type `HAPROXYINSTANCE`. Select an entity to open its summary page with golden metrics (sessions per second, requests per second, and connection errors).
+
+If you don't see data within 5 minutes, see [HAProxy troubleshooting](/docs/opentelemetry/integrations/haproxy/troubleshooting#kubernetes-troubleshooting).
+
+After setting up HAProxy monitoring, you can:
+
+- [Create custom dashboards](/docs/query-your-data/explore-query-data/dashboards/introduction-dashboards/) to visualize your HAProxy metrics
+- [Set up alerts](/docs/alerts/create-alert/create-alert-condition/alert-conditions/) for backend health and error thresholds
+- [Explore your data](/docs/nrql/get-started/introduction-nrql-new-relics-query-language) using New Relic query capabilities
+
+</Step>
+
+</Steps>
+
+## Related articles [#related-articles]
+
+- [Advanced configuration](/docs/opentelemetry/integrations/haproxy/advanced-configuration)
+- [HAProxy metrics reference](/docs/opentelemetry/integrations/haproxy/metrics-reference)
+- [HAProxy distributed tracing](/docs/opentelemetry/integrations/haproxy/distributed-tracing)
+- [HAProxy troubleshooting](/docs/opentelemetry/integrations/haproxy/troubleshooting)
