@@ -1,0 +1,267 @@
+---
+title: セットアップの健全性を監視する
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Monitoring
+metaDescription: 'Check the health of your Federated Logs setups, the Flink job that commits your log files, and the write-ahead log on your gateway pods.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+セットアップが正常であるか、ログがテーブルにコミットされているか、先行書き込みログ（WAL）が機能しているかを確認するには、setup health indicator \[セットアップヘルスインジケーター]、setup dashboard \[セットアップダッシュボード]、およびFlinkジョブとゲートウェイがレポートするメトリクスを使用します。
+
+## セットアップの健全性を監視する [#health]
+
+[<DNT>Federated Logs</DNT>のホームページ](https://one.newrelic.com/logger/federated-logs)では、各セットアップに健全性インジケーター（<DNT>**Healthy**</DNT>または<DNT>**Degraded**</DNT>）が表示されます。このインジケーターは、[エンドツーエンドテスト](/docs/logs/federated-logs/set-up-and-configure-federated-logs#test-setup)の結果に基づいています。ハイフンは、そのセットアップの健全性データが現在利用できないことを意味します。<DNT>**Degraded**</DNT>のセットアップを<DNT>**Healthy**</DNT>の状態に戻すには、[「<DNT>Federated Logs</DNT>のトラブルシューティング」](/docs/logs/federated-logs/troubleshooting#setup-degraded)を参照してください。
+
+パイプラインのヘルスを詳細に表示するには、[dashboards \[ダッシュボード\]](https://one.newrelic.com/dashboards)に移動し、`Federated Logs - <YOUR_SETUP_NAME>`を探します。これには、ログの取り込みから<DNT>Pipeline Control gateway</DNT>、S3、SQS、およびFlinkを経由してIcebergテーブルに至るパスが含まれます。[リソースをプロビジョニングした](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources)ときに`federated-logs.tf`で`enable_dashboard`を`false`に設定しない限り、Terraformはデフォルトでこれを作成します。
+
+## Flinkジョブの健全性を監視する [#monitor-flink-job-health]
+
+Flinkジョブは、`data-processing.tf`が作成するManaged Service for Apache Flinkアプリケーションです。新しいファイルごとに1つのキューメッセージを読み取り、ファイルをテーブルにコミットします。Flinkジョブは、各バッチをコミットするかコミットに失敗した後、`iceberg.commit.`をプレフィックスとしたメトリクスをアカウントに報告します。
+
+AWSでこれらのリソースを見つけるには、以下の名前を使用します。ここで、`<prefix>`は`newrelic-fed-logs-fleet-<fleet_name>`です：
+
+* Flinkアプリケーション： `<prefix>-flink-application`
+* Queue \[キュー]： `<prefix>-flink-sqs-queue`
+* Dead-letter queue \[デッドレターキュー]： `<prefix>-flink-sqs-dlq`
+
+<Callout variant="important">
+バックログをクリアするために、キューまたはデッドレターキューをパージしないでください。ファイルはS3に残りますがコミットされないため、そのログがクエリ可能になることはありません。
+</Callout>
+
+* セットアップごとのコミットと失敗を表示するには、次のクエリを実行します：
+
+  ```sql
+  FROM Metric SELECT
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+    average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+    average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+  WHERE service.name = 'flink-iceberg-commit-worker'
+  FACET setupName SINCE 1 hour ago
+  ```
+
+  正常なセットアップでは、ログが流れている間、**Failed batches** \[失敗したバッチ]がゼロを示し、**Successful batches** \[成功したバッチ]の数が安定して表示されます。
+
+* バッチが失敗した理由を特定するには、失敗を原因別にグループ化します：
+
+  ```sql
+  FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+  WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+  FACET errorCategory, setupName SINCE 1 hour ago
+  ```
+
+  これらのクエリ結果を解釈したり、独自のクエリやアラート条件を作成したりするには、以下のメトリクス定義を使用してください：
+
+  <table>
+  <thead>
+  <tr>
+  <th>
+  メトリック
+  </th>
+
+  <th>
+  説明
+  </th>
+  </tr>
+  </thead>
+
+  <tbody>
+  <tr>
+  <td>
+  `iceberg.commit.success`
+  </td>
+
+  <td>
+  `1` コミットされたバッチの場合は、失敗したバッチの場合は`0`
+  </td>
+  </tr>
+
+  <tr>
+  <td>
+  `iceberg.commit.duration_ms`
+  </td>
+
+  <td>
+  コミットをテーブルに書き込むのに費やされた時間
+  </td>
+  </tr>
+
+  <tr>
+  <td>
+  `iceberg.commit.e2e_latency_ms`
+  </td>
+
+  <td>
+  ログの取り込みからコミットまでの時間
+  </td>
+  </tr>
+  </tbody>
+  </table>
+
+  クエリでこれらのメトリクスをフィルタリングまたはグループ化するには、`tableId`、`setupId`、`setupName`、`fleetId`、または`fleetName`を使用します。失敗したバッチを原因別にフィルタリングまたはグループ化するには、`errorCategory`または`errorMessage`を使用します。
+
+  ログが流れている間でも、一部のバッチが失敗することがあり、**Failed batches** \[失敗したバッチ]にはその数が表示されます。原因を特定して修正するには、[「Flinkジョブの問題」](/docs/logs/federated-logs/troubleshooting#flink-job-issues)を参照してください。
+
+## WALの健全性を監視する [#monitor-wal-health]
+
+[WAL](/docs/logs/federated-logs/write-ahead-log)を有効にすると、ゲートウェイは`otelcol_icebergexporter_wal_`をプレフィックスとするWALヘルス・メトリクスを報告します。すべてのゲートウェイポッドを確認するには、次のクエリを実行します：
+
+```sql
+FROM Metric SELECT
+  max(otelcol_icebergexporter_wal_degraded)                           AS 'Degraded',
+  max(otelcol_icebergexporter_wal_disk_usage_ratio) * 100             AS 'Disk used %',
+  max(otelcol_icebergexporter_wal_pending_segments)                   AS 'Pending segments',
+  max(otelcol_icebergexporter_wal_oldest_pending_segment_age_seconds) AS 'Oldest pending (s)',
+  max(otelcol_icebergexporter_wal_quarantined_segments)               AS 'Quarantined segments',
+  max(otelcol_icebergexporter_wal_shutdown_undrained_segments)        AS 'Undrained at shutdown'
+WHERE clusterName = 'YOUR_CLUSTER_NAME'
+FACET podName SINCE 1 hour ago
+```
+
+これらのクエリ結果を解釈したり、独自のクエリやアラート条件を作成したりするには、以下のメトリクス定義と正常値を使用してください：
+
+<table>
+<thead>
+<tr>
+<th>
+メトリック
+</th>
+
+<th>
+説明
+</th>
+
+<th>
+価値観
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`wal_degraded`
+</td>
+
+<td>
+WALのオープンに失敗し、ゲートウェイがインメモリバッファにフォールバックしたかどうか
+</td>
+
+<td>
+* `0`: Healthy\[正常]
+* `1`：Degraded \[低下]。WALは有効になっていますがオープンできなかったため、耐久性はオフになっています。
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_disk_usage_ratio`
+</td>
+
+<td>
+使用中のWALボリュームの割合
+</td>
+
+<td>
+* `disk_high_watermark`未満：正常
+* `disk_high_watermark`の場合：ゲートウェイは、再試行可能な503またはUNAVAILABLEで新しいレコードを拒否します。
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_pending_segments`
+</td>
+
+<td>
+S3へのアップロードを待機しているディスク上のセグメント
+</td>
+
+<td>
+* `0` `1`まで：正常
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_oldest_pending_segment_age_seconds`
+</td>
+
+<td>
+待機中の最も古いセグメントがディスク上に存在している時間
+</td>
+
+<td>
+* 約1秒未満：正常
+* 増加中：S3へのアップロードが追いついていません。
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_quarantined_segments`
+</td>
+
+<td>
+ゲートウェイが再試行を停止したセグメント
+</td>
+
+<td>
+* `0`: Healthy\[正常]
+* `0`を超える場合：これらのセグメント内のレコードは引き続きディスク上にありますが、S3には到達しません。
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_shutdown_undrained_segments`
+</td>
+
+<td>
+ポッドが終了したときにディスク上に残っているセグメント
+</td>
+
+<td>
+* `0`: Healthy\[正常]
+* `0`を超える場合：これらのセグメント内のレコードは失われます。
+</td>
+</tr>
+
+<tr>
+<td>
+`append_errors` と `error_type = 'wal_disk_watermark'`
+</td>
+
+<td>
+ディスクがウォーターマークに達したため拒否されたレコード
+</td>
+
+<td />
+</tr>
+</tbody>
+</table>
+
+クエリでこれらのメトリクスをフィルタリングまたはグループ化するには、`clusterName`、`podName`、`exporter`、または`service.version`を使用します。
+
+ポッドがデグレード状態の場合は、原因を特定して修正するために[「先行書き込みログの問題」](/docs/logs/federated-logs/troubleshooting#wal-issues)を参照してください。
+
+## 関連記事 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federatedログのトラブルシューティング" path="/docs/logs/federated-logs/troubleshooting">
+セットアップ、運用、Flinkジョブ、および先行書き込みログの問題を診断し、解決します。
+</DocTile>
+
+<DocTile title="Federatedログの先行書き込みログ" path="/docs/logs/federated-logs/write-ahead-log">
+プロセスのクラッシュによってログがS3に到達する前に失われることがないように、ゲートウェイポッドにローカルディスクバッファを追加します。
+</DocTile>
+
+<DocTile title="Federatedログのセットアップと設定" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federatedログ・パイプラインをセットアップし、AWSリソースをプロビジョニングして、データが流れていることを確認します。
+</DocTile>
+</DocTiles>

@@ -1,0 +1,179 @@
+---
+title: Federated 로그 성능 조정
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Control how quickly new Federated Logs become queryable and how much S3 write cost you incur by tuning three gateway batching settings.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+<DNT>Pipeline Control gateway</DNT>은(는) 모든 로그 줄이 도착하는 즉시 스토리지에 기록하지 않습니다. 각 레코드를 개별적으로 기록하면 엄청난 수의 작은 파일이 생성되고 S3 쓰기 비용이 증가합니다. 대신 로그 레코드를 그룹으로 수집하고 그룹이 충분히 커지면 단일 파일로 기록합니다.
+
+세 가지 설정으로 그룹이 기록되는 빈도를 제어할 수 있습니다. 더 자주 기록 → 쿼리 가능할 때까지의 시간 단축, S3 쓰기 비용 증가. 쓰기 빈도가 낮을수록 → 비용은 줄어들고 쿼리 가능 시점까지 소요되는 시간은 늘어납니다. 두 가지를 모두 개선하는 설정은 없습니다.
+
+## 배치 설정 [#settings]
+
+로그 레코드 그룹은 이 세 가지 한도 중 **어느 하나라도** 도달하는 즉시(가장 먼저 도달하는 기준 적용) S3에 단일 파일로 기록됩니다:
+
+### `max_batch_size` 레코드 수 제한 [#max-batch-size]
+
+<DNT>gateway</DNT>이(가) S3에 기록하기 전에 수집하는 로그 레코드 수입니다. 더 자주 기록하려면 이 값을 낮추십시오(쿼리 가능할 때까지의 시간 단축, 비용 증가). 쓰기 빈도를 줄이려면 이 값을 높이십시오(비용은 낮아지고 쿼리 가능할 때까지 걸리는 시간은 늘어납니다). 기본값은 25,000입니다.
+
+### `max_batch_bytes` 데이터 크기 제한 [#max-batch-bytes]
+
+이는 S3에 기록되는 각 배치의 크기를 제한합니다. 파드 메모리를 제한하지 않습니다. `max_batch_size` 또는 `max_batch_bytes`을(를) 높이면 최대 메모리 사용량이 증가하므로 파드 메모리를 모니터링하고 필요한 경우 메모리 제한을 높이십시오. 기본값은 50MB/52,428,800바이트입니다.
+
+### `flush_interval` 시간 제한 [#flush-interval]
+
+그룹이 가득 차지 않더라도 축적된 레코드를 쓰기 전에 <DNT>gateway</DNT>이(가) 대기하는 최대 시간입니다. 이 제한이 없으면 그룹이 느리게 채워지는 로그 볼륨이 적은 기간 동안 레코드가 오랫동안 대기할 수 있습니다. 타이머는 대기 중인 레코드가 있는 경우에만 쓰기를 트리거합니다. 빈 쓰기를 생성하지 않습니다. 볼륨이 높은 경우 일반적으로 타이머가 실행되기 전에 그룹이 채워지므로 타이머가 쓰기를 트리거하는 경우는 거의 없습니다. 기본값은 5초입니다.
+
+## 쓰기를 트리거하는 설정 [#write-trigger]
+
+먼저 도달하는 한도에 의해 쓰기가 트리거됩니다. 쓰기 간 유효 시간은 다음과 같습니다:
+
+```
+time between writes = the smallest of:
+  - flush_interval                              (the time limit)
+  - time to reach max_batch_size records        (the record count limit)
+  - time to reach max_batch_bytes of data       (the size limit)
+```
+
+실제로 쓰기를 트리거하는 제한은 로그 볼륨에 따라 다릅니다:
+
+| 로그 볼륨            | 일반적으로 쓰기를 트리거하는 요소                                | 조정할 설정            |
+| ---------------- | ------------------------------------------------- | ----------------- |
+| **낮은**           | 시간 제한(`flush_interval`) (레코드가 느리게 축적됨)            | `flush_interval`  |
+| **중간/높음**        | 레코드 수(`max_batch_size`) (레코드가 빠르게 축적됨)            | `max_batch_size`  |
+| **높음+증가된 레코드 수** | 크기 제한(`max_batch_bytes`) (레코드 수에 도달하기 전에 크기에 도달함) | `max_batch_bytes` |
+
+<Callout variant="important">
+현재 쓰기를 트리거하지 않는 제한을 조정해도 아무런 효과가 없습니다. 예를 들어, 시간 제한이 이미 먼저 쓰기를 트리거하고 있는 경우 로그 볼륨이 적을 때 `max_batch_size`을(를) 높여도 아무런 영향을 미치지 않습니다.
+</Callout>
+
+어떤 제한이 쓰기를 트리거하는지 확인하려면 다음을 실행하십시오:
+
+```sql
+FROM Metric SELECT sum(otelcol_icebergexporter_batches_flushed_by_reason)
+WHERE service.name = 'pipeline-control-gateway'
+FACET flush_reason SINCE 1 hour ago
+```
+
+`flush_reason` 값은 `max_size`, `max_bytes`, `timeout` 및 `shutdown`입니다.
+
+## 쿼리 가능할 때까지의 비용 및 시간 [#cost-time-until-queryable]
+
+쿼리 가능할 때까지의 비용과 시간은 모두 그룹이 기록되는 빈도라는 한 가지 요소에 따라 달라집니다. 이 두 가지는 항상 반대 방향으로 움직입니다.
+
+| 쓰기 빈도                | 쿼리 가능할 때까지의 시간 | S3 쓰기 비용        |
+| -------------------- | -------------- | --------------- |
+| **자주** (작은 그룹/짧은 간격) | 낮은             | 더 높음(많은 소규모 쓰기) |
+| **드물게** (큰 그룹/긴 간격)  | 높은             | 더 낮음            |
+
+### 비용 [#cost]
+
+그룹이 기록될 때마다 <DNT>gateway</DNT>은(는) 하나의 S3 쓰기 요청을 수행합니다. S3 쓰기 비용은 쓰기 횟수에 비례합니다:
+
+```
+cost ∝ number of writes = time period ÷ time between writes
+```
+
+더 적고 더 큰 그룹 → 더 적은 쓰기 requests → 더 낮은 비용. 그룹을 안전하게 얼마나 크게 만들 수 있는지는 사용 가능한 <DNT>gateway pod&apos;s</DNT> 메모리에 의해 제한됩니다. 쓰기가 더 빈번해지면 작은 파일도 더 많이 생성되어 커밋 및 압축 작업이 증가하며, 압축이 완료될 때까지 느린 쿼리가 발생할 수 있습니다.
+
+### 쿼리 가능할 때까지의 시간 [#time-until-queryable]
+
+쿼리 가능할 때까지의 시간은 로그 레코드가 생성된 후 쿼리 가능해질 때까지 걸리는 시간입니다. 다음과 같이 구성됩니다:
+
+```
+Time until queryable ≈ time between writes   (accumulation — what you control)
+              + ~5 seconds     (S3 write, notification, and commit — roughly fixed)
+```
+
+이러한 설정으로 제어할 수 있는 부분은 첫 번째 조건, 즉 그룹이 기록되기 전까지 레코드가 대기하는 시간입니다. 다른 두 항목은 대략적으로 고정되어 있으며 여기서는 조정되지 않습니다.
+
+## 설정을 구성하십시오. [#configure]
+
+<DNT>Pipeline Control</DNT>의 단순화된 구성에 있는 `performance` 블록 내에서 이 세 가지 값을 설정합니다. 두 곳에 배치할 수 있습니다. 값은 다음 우선순위에 따라 **필드별로** 확인됩니다:
+
+**파티션 값 → 설정 값 → 기본 제공 기본값**
+
+설정하지 않은 항목은 다음 수준으로 넘어가며, 기본 제공 기본값(`flush_interval: "5s"`, `max_batch_size: 25000`, `max_batch_bytes: 52428800`)으로 끝납니다. 아무것도 설정하지 않는 구성은 기존 동작을 변경하지 않고 유지합니다.
+
+### 파티션별: `fedlogsExporter` 단계에서 [#per-partition]
+
+해당 파티션만 조정하려면 파티션의 익스포터에 `performance`을(를) 설정하십시오. 각 파티션은 기본값으로 미리 채워져 있습니다. 재정의할 값만 변경하십시오.
+
+```yaml
+fedlogsExporter/<partitionId>:
+  performance:
+    flush_interval: "5s"
+    max_batch_size: 25000
+    max_batch_bytes: 52428800
+  config:
+    # ...storage / catalog / authentication — leave unchanged
+```
+
+### 설정별(`split/Fedlogs` 단계에서) [#per-setup]
+
+설정에 대한 대체 값을 설정하려면 설정의 파티션 라우터에서 `performance`을(를) 설정하십시오. 파티션은 세 가지 값으로 모두 미리 채워져 있으므로, 파티션의 `performance` 블록에서 제거한 필드에 대해서만 파티션이 설정 값으로 대체됩니다.
+
+```yaml
+split/Fedlogs_<setupId>:
+  kind: "fedlogs_partition_routing"
+  performance:
+    flush_interval: "30s"
+    max_batch_size: 100000
+  # ...
+```
+
+### 우선순위 예시 [#precedence-example]
+
+앞의 두 블록을 고려할 때 파티션 `<partitionId>`은(는) 다음과 같이 확인됩니다:
+
+* `flush_interval: "5s"` 그리고 파티션 블록의 `max_batch_size: 25000`
+* `max_batch_bytes: 52428800` 내장된 기본값(어느 수준에서도 설정되지 않음)
+
+세 개의 필드가 모두 파티션 블록에 설정되어 있으므로 설정 블록은 `<partitionId>`에 영향을 주지 않습니다. 설정 값을 적용하려면 파티션의 `performance` 블록에서 필드를 제거하십시오. 예를 들어 `flush_interval`이(가) 제거된 파티션은 설정의 `flush_interval: "30s"`(으)로 넘어갑니다.
+
+## 볼륨별 시작점 [#starting-points]
+
+올바른 값은 하나의 <DNT>gateway pod</DNT>이(가) 처리하는 로그 볼륨에 따라 달라집니다. 여기에 있는 표는 평균 레코드 크기를 -1.3KB로 가정하여 세 가지 볼륨 수준에 대해 모델링된 시작점을 제공합니다.
+
+쓰기/일 수치는 **파티션당, 파드당** 기준입니다. 총계를 추정하려면: `total writes/day ≈ pods × partitions × 86,400 ÷ seconds between writes`. 게이트웨이 파드는 자동으로 확장되므로 플릿이 확장됨에 따라 파드당 볼륨이 변경됩니다. 대규모 확장 이벤트 이후에 어떤 제한이 쓰기를 트리거하는지 다시 확인하십시오.
+
+<Callout variant="tip">
+이는 보장된 결과가 아니라 **조정을 위한 시작점**입니다. 적용 후 쿼리가 가능해질 때까지의 실제 시간과 S3 비용을 모니터한 다음 조정하십시오.
+</Callout>
+
+### 적은 볼륨: 파드당 -1MB/s(-770레코드/초) [#low-volume]
+
+적은 볼륨에서는 레코드가 천천히 누적되므로 시간 제한(`flush_interval`)에 의해 쓰기가 트리거됩니다. 이 볼륨에서는 다른 두 설정을 조정해도 거의 영향을 미치지 않습니다.
+
+| 목표            | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -쓰기 간격 | -쿼리 가능할 때까지의 시간 | S3 쓰기/일(파티션당, 파드당) |
+| ------------- | ---------------- | ---------------- | ----------------- | ------ | --------------- | ------------------ |
+| **더 짧은 지연시간** | 1s               | 5,000            | 50MB              | -1초    | -6초             | 가장 높음(-86k 쓰기/일)   |
+| **균형 잡힌**     | 30대              | 25,000           | 50MB              | -30초   | -35초            | 낮음(-2.9k 쓰기/일)     |
+| **더 낮은 비용**   | 60초              | 200,000          | 64MB              | -60s   | -65초            | 최저(-1.4k 쓰기/일)     |
+
+### 중간 볼륨: 파드당 -5MB/s(-3,850레코드/초) [#medium-volume]
+
+배치가 빠르게 채워지므로 `max_batch_size`이(가) 플러시를 제어합니다(저비용 측면에서는 `max_batch_bytes`).
+
+| 목표            | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -쓰기 간격 | -쿼리 가능할 때까지의 시간 | S3 쓰기/일(파티션당, 파드당)      |
+| ------------- | ---------------- | ---------------- | ----------------- | ------ | --------------- | ----------------------- |
+| **더 짧은 지연시간** | 5초               | **5,000**        | 50MB              | -1.3초  | -6초             | 최고(-66k 쓰기/일)           |
+| **균형 잡힌**     | 30대              | **25,000**       | 50MB              | -6.5초  | -12s            | Medium\[중간] (-13k 쓰기/일) |
+| **더 낮은 비용**   | 60초              | 200,000          | **64MB**          | -13.4초 | -18초            | 최저(-6.4k 쓰기/일)          |
+
+### 높은 볼륨: 파드당 -10MB/s(-7,700레코드/초) [#high-volume]
+
+중간 볼륨과 동일한 패턴입니다. `max_batch_size`은(는) 더 낮은 지연시간 설정을 제어하고, `max_batch_bytes`은(는) 최저 비용 설정을 제어합니다. 부하가 더 높은 게이트웨이는 더 높은 파드당 속도로 실행될 수 있습니다. 이 행에서 시작하여 어떤 제한이 쓰기를 트리거하는지 확인하십시오.
+
+| 목표            | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -쓰기 간격 | -쿼리 가능할 때까지의 시간 | S3 쓰기/일(파티션당, 파드당)      |
+| ------------- | ---------------- | ---------------- | ----------------- | ------ | --------------- | ----------------------- |
+| **더 짧은 지연시간** | 5초               | **5,000**        | 50MB              | -0.65s | -6초             | 최고(-133k 쓰기/일)          |
+| **균형 잡힌**     | 30대              | **25,000**       | 50MB              | -3.25s | -8s             | 중간(-27k 쓰기/일)           |
+| **더 낮은 비용**   | 60초              | 200,000          | **64MB**          | -6.7s  | -12s            | Lowest\[최저] (-13k 쓰기/일) |
