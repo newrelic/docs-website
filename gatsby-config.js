@@ -1,4 +1,5 @@
 const fs = require('fs');
+const adapter = require('gatsby-adapter-netlify').default;
 const path = require('path');
 const parse = require('rehype-parse');
 const unified = require('unified');
@@ -42,6 +43,9 @@ const ignoreI18nFolders = () => {
 };
 
 module.exports = {
+  // Netlify deploys go through Gatsby's adapter (image CDN: NETLIFY_IMAGE_CDN in
+  // netlify.toml); it also writes the _headers gatsby-plugin-netlify did
+  adapter: adapter(),
   trailingSlash: 'always',
   flags: {
     DEV_SSR: true,
@@ -60,7 +64,6 @@ module.exports = {
       'https://docs.newrelic.com/docs/style-guide/writing-guidelines/create-edit-content/',
   },
   plugins: [
-    `gatsby-plugin-netlify`,
     'gatsby-plugin-react-helmet',
     {
       resolve: `gatsby-source-filesystem`,
