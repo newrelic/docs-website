@@ -1,0 +1,609 @@
+---
+title: Federatedログのトラブルシューティング
+type: troubleshooting
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Troubleshooting
+metaDescription: 'Diagnose and resolve common Federated Logs issues: no logs appear, logs delayed or missing, degraded setup health, and type-conflict query results.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+このページは、<DNT>Federated Logs</DNT>に関する問題の診断および修正に役立ちます。セットアップ中の問題、運用およびクエリの問題、<DNT>Flink</DNT>ジョブの問題、および先行書き込みログ（WAL）の問題について説明します。
+
+インストレーション、DNSと証明書、データ受信、パフォーマンスなど、<DNT>Pipeline Control gateway</DNT>に固有の問題については、[「Pipeline Controlゲートウェイのトラブルシューティング」](/docs/new-relic-control/pipeline-control/troubleshooting/gateway-issues)を参照してください。
+
+## セットアップの問題 [#setup-issues]
+
+### `terraform plan` セットアップ名またはパーティション名を拒否します [#invalid-name]
+
+**問題**：Terraformがセットアップ名またはパーティション名を拒否します。
+
+**症状**：
+
+* `terraform plan` 何かが作成される前に、`setup_name`またはパーティションテーブル名に言及する検証エラーを返します。
+* `Log_Federated`をパーティション名とした場合、エラーはトップレベルに表示されません。これはTerraformがパーティションモジュールに到達したときにのみ表示されるため、想定よりも深いところから来ているように見えることがあります。
+
+**解決**：
+
+1. **セットアップ名を確認してください。**`setup_name`は小文字、数字、ハイフンのみを使用し、3～26文字である必要があります。また、先頭または末尾にハイフンを使用することはできません。
+2. **パーティション名を確認してください。**`partition_tables`内の名前は、`Log_my_partition`のように`Log_`で始まる必要があります。
+3. 大文字小文字を問わず、パーティション名として**`Log_Federated`を使用しないでください**。その名前はデフォルトのパーティション用に予約されています。デフォルトのパーティションの保持期間を変更するには、`default_table_setting`を使用してください。
+
+### `terraform apply` `NEW_RELIC_API_KEY`エラーで失敗します [#api-key-missing]
+
+**問題**：NerdGraphを呼び出すには、`data-processing.tf`と`federated-logs.tf`の両方でNew RelicユーザーAPIキーを`NEW_RELIC_API_KEY`環境変数として設定する必要があります。
+
+**症状**：
+
+* `data-processing.tf`または`federated-logs.tf`に対して`terraform apply`を実行すると、`NEW_RELIC_API_KEY`に言及するエラーが発生して失敗します。
+* 変数をエクスポートしたことがない場合、Terraformは`KeyError: 'NEW_RELIC_API_KEY'`のようなPythonエラーで失敗することがあります。
+
+**解決**：
+
+`terraform apply`を実行するターミナルまたはCI/CDパイプラインで、変数をエクスポートし、再度`terraform apply`を実行します：
+
+```bash
+export NEW_RELIC_API_KEY="your-api-key"
+```
+
+### `terraform apply` &quot;no license key available&quot;エラーで失敗します。 [#license-key-missing]
+
+**問題**：Flinkがメトリクスを送信できるようにするには、`data-processing.tf`でNew Relicライセンスキーを`NEW_RELIC_LICENSE_KEY`環境変数として設定する必要があります。`federated-logs.tf`には必要ありません。
+
+**症状**：
+
+* `data-processing.tf`に対して`terraform apply`を実行すると、次のエラーで失敗します： `Error: no license key available. Set var.newrelic_license_key or the NEW_RELIC_LICENSE_KEY environment variable.`
+
+**解決**：
+
+`terraform apply`を実行するターミナルまたはCI/CDパイプラインで、まずそれをエクスポートしてください：
+
+```bash
+export NEW_RELIC_LICENSE_KEY="your-license-key"
+```
+
+### `data-processing.tf` Flink JARのダウンロードに失敗します。 [#flink-jar-download-fails]
+
+**問題**：Flink JARのダウンロードに失敗します。
+
+**症状**：
+
+* `terraform apply` `data-processing.tf`で、`Access denied to ... (HTTP 401/403)`または`JAR not found at ... (HTTP 404)`のいずれかで失敗します。
+
+**解決**：
+
+* **401/403**：S3がパブリック`nr-downloads-main`バケット内のJARへのアクセスを拒否しました。通常、VPCエンドポイントポリシーが原因です。ポリシーを更新して、Terraformランナーのそのバケットでの`s3:GetObject`を許可します。
+* **404**：`flink_iceberg_commit_worker_version`は存在しないバージョンに設定されています。渡しているバージョン文字列を再確認してください。
+
+### `federated-logs.tf` &quot;No AWS Connection Entity found for fleet\_entity\_guid&quot;で失敗します [#fleet-entity-not-found]
+
+**問題**：`data-processing.tf`がまだ適用されていない場合、または誤った`fleet_entity_guid`を渡した場合、`federated-logs.tf`はフリート接続を見つけることができません。
+
+**症状**：
+
+* `terraform apply` 期待されるフリート接続が見つからないため、`federated-logs.tf`で&quot;No AWS Connection Entity found for fleet\_entity\_guid&quot;というエラーが発生して失敗します。
+
+**解決**：
+
+まず`data-processing.tf`を適用し、次にその`fleet_entity_guid`出力を`federated-logs.tf`に渡してください。
+
+### クロスアカウント設定では、ファイルはS3に到達しますが、エラーなしでクエリは何も返しません [#cross-account-metadata-silent]
+
+**問題**：`data-processing.tf`とは異なるAWSアカウントに`federated-logs.tf`をデプロイした場合、ストレージアカウントのIDが`allowed_source_account_ids`に含まれていない限り、SQSキューはストレージアカウントからのEventBridge配信を拒否します。
+
+**症状**：
+
+* すべてがエラーなしで適用されます。
+* データは、[「ファイルはS3に表示されますが、パーティションにクエリを実行しても行が返されません」](#logs-not-queryable)で説明されている通常のメタデータラグを過ぎても、クエリ可能になりません。
+
+**解決**：
+
+ストレージアカウントのIDを`data-processing.tf`の`allowed_source_account_ids`に追加し、再適用してください。確認するには、ストレージアカウントのEventBridgeルールの`FailedInvocations`メトリクスを確認してください。
+
+### 新しいセットアップまたはパーティションがログを受信していません [#new-setup-partition-not-receiving]
+
+**問題**：新しいセットアップまたはパーティションを作成しましたが、そこにログが到着しません。
+
+**解決**：
+
+1. セットアップまたはパーティションについて、**Terraformが正常に適用されたことを確認してください**（エラーなし）。
+2. ルーティング条件やFleet Controlでのデプロイメントの確認など、**ガイド付きフローを完了したことを確認してください**。
+3. ****パイプラインを検証するには、「[ Federated Logsのセットアップと構成 」で説明されている エンドツーエンドのチェックを実行してください 。](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup)
+4. 新しいパーティションが**Logs &gt; Data Partitions &gt; Federated Logs**の下に表示されることを確認してください。
+
+## 運用およびクエリの問題 [#operational-querying-issues]
+
+セットアップ、Flinkジョブ、および先行書き込みログの健全性を確認するには、[Monitor setup health \[セットアップの健全性のモニター\]](/docs/logs/federated-logs/monitor-setup-health)をご覧ください。ほとんどのデータフローの問題は、ゲートウェイの必須監視ダッシュボードの**Data Throughput** \[データスループット]、**Data Drop Events** \[データドロップイベント]、および**E2E Latency** \[E2Eレイテンシ]ウィジェットからも診断できます。以下の症状がゲートウェイまたはAWSリソースを示している場合、そのダッシュボードで確認するのが最も早い方法です。
+
+### フェデレーションパーティションにログが表示されません [#no-logs-appear]
+
+**問題**：設定後、パーティションにクエリを実行しても行が返されません。たとえば、`SELECT * FROM Log_federated SINCE 1 hour ago`は何も返しません。
+
+**解決**：
+
+1. **ログがゲートウェイに到達していることを確認します。**ゲートウェイの基本監視ダッシュボードで、**Data Throughput (MB/s)** \[データスループット(MB/s)] を確認してください。ゼロの場合、ログはゲートウェイに到達していません。ログフォワーダーがゲートウェイのエンドポイントを指していることを確認してください。[「エージェント設定を変更する」](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/)を参照してください。
+
+2. **ゲートウェイのログでエラーを確認します。**起動、認証情報、またはS3書き込みエラーを探します：
+
+   ```shell
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "error|panic|assumerole|credential|accessdenied|putobject"
+   ```
+
+3. **ルーティング条件を確認してください。**セットアップ中に設定した条件が、送信しているログと一致していることを確認してください。属性名と値では、大文字と小文字が区別されます。
+
+4. **ゲートウェイのデプロイメントが適用されたことを確認してください。**Fleet Controlで、セットアップ中に作成したデプロイメントが**Confirmed**\[確認済み]と表示されていることを確認してください。
+
+5. **ファイルがS3に到着していることを確認します：**
+
+   ```bash
+   aws s3 ls s3://<your-bucket>/<your-prefix>/ --recursive | tail
+   ```
+
+   ファイルが到達しているにもかかわらずデータをクエリできない場合は、[「ファイルはS3に表示されますが、パーティションにクエリを実行しても行が返されません」](#logs-not-queryable)を参照してください。
+
+<Callout variant="tip">
+ゲートウェイからNew Relicまでのパイプライン全体を確認するには、[「Federated Logsのセットアップと構成」](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup)で説明されているエンドツーエンドのチェックを実行してください。
+</Callout>
+
+### ログが遅延している、または予想より少ない [#logs-delayed-missing]
+
+**問題**：Federated Logsにギャップがある、または表示されるログが予想より少ないです。
+
+**解決**：
+
+1. **ドロップされたデータがないか確認してください。**ゲートウェイの必須監視ダッシュボードで、**Data Drop Events** \[データドロップイベント]を確認してください。WALが有効な場合、インメモリメトリクスはWALフリートで報告されないため、このウィジェットはWALドロップを報告しません。代わりに[「WALヘルスのモニター」](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)でクエリを実行し、その後[「先行書き込みログの問題」](#wal-issues)を参照してください。ゼロ以外の値は、たとえば内部キューがいっぱいになった場合などに、ゲートウェイがデータをドロップしたことを意味します。ルーティング条件に一致している場合でも、ログがドロップされることがあります。
+2. **ゲートウェイが過負荷になっているかどうかを確認してください。****Data Throughput**\[データスループット]および**Service Health**\[サービスヘルス]を確認してください。スループットが容量の上限に近い場合は、ルーティング条件を厳しくしてフェデレーションストレージにルーティングされるデータ量を減らすか、ゲートウェイをスケールアップしてください。ガイダンスについては、[「サイジングとスケーリング」](/docs/new-relic-control/pipeline-control/gateway/sizing-and-scaling)を参照してください。
+3. **通常のメタデータの遅延を許容します。**バッチ処理の設定にもよりますが、通常、新しいログファイルは書き込まれてから数秒以内にクエリ可能になります。[「クエリ可能になるまでの時間」](/docs/logs/federated-logs/tune-performance#latency)を参照してください。
+
+### ファイルはS3に表示されますが、パーティションにクエリを実行しても行が返されません [#logs-not-queryable]
+
+**問題**：ParquetファイルはS3バケットに到達していますが、パーティションにクエリを実行しても、通常のメタデータラグ以外は何も返されません。
+
+**解決**：
+
+1. 通常のメタデータの遅延を除外するには、**数秒間、または[フラッシュ間隔](/docs/logs/federated-logs/tune-performance#flush-interval)に約5秒を足した時間待機し、**再度クエリを実行してください。
+2. `data-processing.tf`を適用したAWSアカウントで、**メタデータ更新リソースを確認してください**。
+
+ファイルがS3に到達した後、EventBridgeルールはそれに関する通知をSQSキューに送信します。Amazon Managed Service for Apache Flinkアプリケーションは各通知を読み取り、ファイルをテーブルのメタデータにコミットします。これにより、そのログがクエリ可能になります。Flinkがファイルをコミットできない場合、通知はデッドレターキュー（失敗したメッセージを保持する別のキュー）に移動します。次の順序で各ステージを確認してください：
+
+1. Flinkアプリケーションは<DNT>**Running**</DNT>です。そうでない場合は、[「ファイルはS3に到着するが、Flinkアプリケーションが実行されていない」](#flink-not-running)を参照してください。
+2. SQSキューはメッセージを受信しており、そのバックログは増加していません。空のままの場合は、ストレージアカウントにEventBridgeルールが存在することを確認してください。
+3. デッドレターキュー（`<prefix>-flink-sqs-dlq`）は空です。メッセージがある場合、Flinkはそれらのファイルをコミットできませんでした。[「デッドレターキューにメッセージがある」](#dlq-messages)を参照してください。
+
+### カラムがnullであるか、予期しない値が含まれています [#column-null-unexpected]
+
+**問題**：同じ属性がアプリケーション間で異なるデータ型で到着します — たとえば、`status_code`があるサービスからは整数として、別のサービスからは文字列として到着します。一部の値は、型指定された列ではなく、フォールバックの`attributes`列に格納されます。
+
+**症状**：
+
+* アプリケーションが値を送信したにもかかわらず、クエリの列がnullになります。
+* 列に誤っていると思われる値が含まれています。
+
+**解決**：
+
+列のすべての値を取得するには、[「型の競合がある列のクエリ」](/docs/logs/federated-logs/query-federated-logs#type-conflicts)で説明されている`jparse`を使用した型競合クエリパターンを使用してください。今後の競合を防ぐために、属性のデータ型を正規化してください — ゲートウェイ変換を使用するか、すべてのサービスが同じ型を送信するようにログソースで正規化します。
+
+コンパクションまたはクエリがカラムで`Unsupported type`またはキャストエラーを報告した場合、そのカラムのファイルの型がテーブルと一致していません。テーブル名とカラム名を添えて、[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。
+
+### セットアップのヘルスがDegraded \[低下]と表示される [#setup-degraded]
+
+**問題**：Degraded\[低下]は、New RelicによるAWSリソースのチェックで読み取りまたは書き込みの失敗が見つかったことを意味します。これは多くの場合、権限の取り消しやリソースの削除が原因です。
+
+**症状**：
+
+* [setup list \[セットアップリスト\]](/docs/logs/federated-logs/monitor-setup-health#health)には、いずれかのセットアップで**Degraded** \[低下]と表示されます。
+
+**解決**：
+
+1. **ゲートウェイを確認してください。**ゲートウェイの必須監視ダッシュボードで、影響を受けるクラスタを確認してください。
+2. **IAMロールとポリシーが存在することを確認します。**このセットアップのロールとポリシーがまだ存在し、変更されていないことを確認してください。
+3. **ストレージリソースが存在することを確認してください。**このセットアップ用のS3バケットとGlueカタログテーブルがまだ存在していることを確認してください。
+4. 原因を特定できない場合は、**New Relicサポートにお問い合わせください**。セットアップのパフォーマンスが低下した時間帯と、[「サポートのために収集する情報」](#support-information)に記載されている情報を含めてください。
+
+Degraded\[低下]状態かつ一時停止されている設定は、根本的なアクセスの問題を解決するまで再有効化できません。
+
+## Flinkジョブの問題 [#flink-job-issues]
+
+これらの問題には、S3内の新しいファイルごとにキューメッセージを読み取り、テーブルにファイルをコミットするFlinkジョブが関連しています。
+
+### ファイルはS3に到達しますが、Flinkアプリケーションが実行されていません [#flink-not-running]
+
+**問題**：アプリケーションが停止しているか、まったく起動されていないため、キューを読み取るものがありません。
+
+**症状**：
+
+* ログがクエリ可能になりません。
+* キューのバックログが増加します。
+* 設定に**Degraded**\[低下]と表示され、「No commit metrics reported for this setup」と表示されます。
+
+**解決**：
+
+1. アプリケーションのステータスを確認してください。ダッシュボードの**Data Processing - SQS &amp; Flink**\[データ処理 - SQS &amp; Flink]ページで、**Flink Uptime vs Downtime**\[Flinkの稼働時間対ダウンタイム]は稼働時間がゼロ、またはダウンタイムが増加していることを示しています。または、以下を実行します。
+
+   ```bash
+   aws kinesisanalyticsv2 describe-application --application-name <prefix>-flink-application --query "ApplicationDetail.ApplicationStatus"
+   ```
+
+   * ステータスが`READY`の場合、アプリケーションが停止しているか、まったく起動されていないことを意味します。Managed Service for Apache Flink console \[コンソール]から起動するか、`aws kinesisanalyticsv2 start-application --application-name <prefix>-flink-application`を実行してください。
+   * `terraform apply`のたびに`READY`に戻る場合は、`data-processing.tf`で`start_application`が`false`に設定されていないこと、およびTerraformを実行するロールに`kinesisanalyticsv2:StartApplication`があることを確認してください。
+
+2. **Queue Depth — Visible Messages**\[キューの深さ — 表示可能なメッセージ]がゼロになることを確認します。
+
+### コミットの失敗 [#commits-fail]
+
+**問題**：Flinkジョブがテーブルにバッチをコミットできません。
+
+**症状**：
+
+* クエリからログが欠落しています。
+
+* [「Monitor Flink job health\[Flinkジョブヘルスのモニター\]」](/docs/logs/federated-logs/monitor-setup-health#monitor-flink-job-health)で説明されている次のクエリが1つ以上のFailed batches\[失敗したバッチ]を返すか、**Iceberg Commit Activity**\[Icebergコミットアクティビティ]に失敗が表示されます：
+
+  ```sql
+  FROM Metric SELECT
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+    average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+    average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+  WHERE service.name = 'flink-iceberg-commit-worker'
+  FACET setupName SINCE 1 hour ago
+  ```
+
+**解決**：
+
+1. 前のクエリでデータが返されない場合は、`data_processing`で`enable_metrics`が`false`になっていないことを確認してください。その状態の場合、Flinkジョブはメトリクスを送信しません。
+
+2. バッチが失敗した理由を特定するには、次のクエリを実行してください：
+
+   ```sql
+   FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+   WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+   FACET errorCategory, setupName SINCE 1 hour ago
+   ```
+
+3. `errorCategory`をアクションと照合します：
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   `errorCategory`
+   </th>
+
+   <th>
+   説明
+   </th>
+
+   <th>
+   アクション
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `ASSUME_ROLE_FAILURE`
+   </td>
+
+   <td>
+   アプリケーションはセットアップの`pcg-writer`ロールを引き受けることができません
+   </td>
+
+   <td>
+   ステップ4でロールとアクセスを修正してください。
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `ACCESS_DENIED`
+   </td>
+
+   <td>
+   S3、Glue、またはKMSで`pcg-writer`ロールが拒否されています。
+   </td>
+
+   <td>
+   ステップ4でロールとアクセスを修正してください。
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `OPTIMISTIC_LOCK_CONFLICT`
+   </td>
+
+   <td>
+   別のライターが同時にテーブルを変更しました。アプリケーションは自動的に再試行します。
+   </td>
+
+   <td>
+   1回の発生であれば、アクションは必要ありません。問題が続く場合は、手動スクリプトなど、テーブルに書き込んでいる他の処理を停止してください。
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `SCHEMA_CONFLICT`、 `VALIDATION_ERROR` 、 `NOT_FOUND`
+   </td>
+
+   <td>
+   アプリケーションがコミットできないファイルまたはテーブル
+   </td>
+
+   <td>
+   [「デッドレターキューにメッセージがある」](#dlq-messages)で説明されているように、失敗したメッセージを調べてください。カラムの値が誤っているか欠落している場合は、[カラムがnullであるか、予期しない値が含まれている](#column-null-unexpected)を参照してください。
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   その他の値
+   </td>
+
+   <td>
+   原因が認識されていません
+   </td>
+
+   <td>
+   `errorMessage`のテキストを添えて[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+4. ロールとアクセスを修正するには：
+
+* まず、アプリケーションのロググループでエラーを探します：
+
+  ```bash
+  aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"Failed to assume role"'
+  ```
+
+* 次に、セットアップの`pcg-writer`ロールが存在し、その信頼ポリシーと`fleet_entity_guid`タグが`data-processing.tf`の`fleet_entity_guid`出力と一致していることを確認します。
+
+* 次に、`ACCESS_DENIED`について、ロールのポリシーでバケット、Glueテーブル、およびバケットが暗号化されている場合はKMSキーが許可されていることを確認してください。キーポリシーにはロールを含める必要があります。
+
+* 最後に、`federated-logs.tf`に対して`terraform apply`を再度実行し、ロール、信頼ポリシー、およびタグを復元します。
+
+### キューのバックログが増加し続けます [#queue-backlog]
+
+**問題**：アプリケーションがコミットするよりも早くファイルが到着しているか、まったくコミットされていません。
+
+**症状**：
+
+* **Queue Depth — Visible Messages**\[キューの深さ—表示可能なメッセージ]または**Oldest Message Age**\[最も古いメッセージの経過時間]が上昇し続けます。
+* デッドレターキューは空です。
+
+**解決**：
+
+1. [「ファイルはS3に到達しますが、Flinkアプリケーションが実行されていません」](#flink-not-running)で説明されているように、アプリケーションが実行されていることを確認してください。
+2. 「 [コミットの失敗](#commits-fail) 」で説明されているように、** Failed batches**\[失敗したバッチ] がゼロであることを確認してください。
+3. どちらも問題がなく、**Iceberg Commit Duration (ms)**\[Icebergコミット時間（ms）]が上昇し続けている場合、各コミットが遅くなっています。設定名とこれらのチャートを添えて、[New Relicサポートにお問い合わせ](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)ください。
+
+### デッドレターキューにメッセージがある [#dlq-messages]
+
+**問題**：ファイルのコミットが`sqs_max_receive_count`回（デフォルトでは3回）の配信後に失敗し、デッドレターキューに移動しました。
+
+**症状**：
+
+* **DLQ - Approximate Visible Messages\[DLQ - おおよその表示可能なメッセージ]**がゼロより大きいです。
+
+**解決**：
+
+1. メッセージを削除せずにいくつか読み取ってください：
+
+   ```bash
+   aws sqs receive-message --queue-url <dlq_url> --max-number-of-messages 5 --visibility-timeout 0 --attribute-names All --message-attribute-names All
+   ```
+
+2. キューはフリート全体にサービスを提供するため、アクションを実行する前にメッセージ本文の`detail.setupId`がご自身のセットアップであることを確認してください。
+
+3. 本文のS3キーを確認し、アプリケーションのロググループでそのエラーを探します：
+
+   ```bash
+   aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"<s3-key>"'
+   ```
+
+4. [コミットの失敗](#commits-fail)に記載されているように、原因を修正してください。エラーでファイル自体が無効であることが示されている場合は、S3キーを添えて[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。
+
+5. デッドレターキューからソースキューへメッセージをリドライブしてください。リドライブは手動であり、修正前にリドライブするとメッセージが送り返されます。デフォルトの保持期間である14日より古いメッセージは削除されます。
+
+## 先行書き込みログの問題 [#wal-issues]
+
+これらの問題は、`fedLogsWal.enabled`が`true`の場合にのみ適用されます。どれが一致するかを確認するには、[「WALヘルスのモニター」](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)でクエリを実行してください。
+
+<Callout variant="important">
+**Pending segments** \[保留中のセグメント]または**Quarantined segments** \[隔離されたセグメント]が0より大きい間は、ゲートウェイポッドを削除、ドレイン、ロールアウト、またはスケールインしないでください。WALボリュームはポッドとともに削除されるため、ゲートウェイがすでに受け入れている場合でも、S3に到達していないボリューム上のレコードはすべて失われます。まず原因を修正し、バックログが0になるまでお待ちください。
+</Callout>
+
+### WALを有効にした後、ゲートウェイポッドが`Pending`のままになる [#wal-pods-pending]
+
+**問題**：各ポッドのWALボリューム（PVC）を作成できません。
+
+**症状**：
+
+* WALを有効にした後、ゲートウェイポッドが起動せず、`Pending`のままになります。
+
+**解決**：
+
+1. ボリューム、StorageClass、およびEBS CSIドライバーを確認してください：
+
+   ```bash
+   kubectl get pvc -n <namespace> | grep wal-data
+   kubectl get sc gp3-pcg-wal
+   kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+   kubectl -n kube-system logs -l app=ebs-csi-controller -c ebs-plugin --tail=100 | grep -iE "accessdenied|assumerolewithwebidentity"
+   ```
+
+2. 結果を照合します：
+
+   * **StorageClassが見つかりません：**`gp3-pcg-wal`を作成してください。[「ストレージの前提条件のセットアップ」](/docs/logs/federated-logs/write-ahead-log#storage-prereqs)を参照してください。
+   * **EBS CSIドライバーのポッドがない場合：**`aws-ebs-csi-driver`アドオンをインストールします。
+   * **`AccessDenied`または`AssumeRoleWithWebIdentity`のエラー：**`kube-system:ebs-csi-controller-sa`のIAMロールが間違っています。信頼ポリシー（OIDC ID、`sub`、`aud`）を確認し、`AmazonEBSCSIDriverPolicy`がアタッチされていることを確認してください。
+
+3. `Retrieving IMDS metadata failed … context deadline exceeded`のログ行は無視してください。これは無害です。
+
+### WALは有効になっていますが、アクティブになっていません [#wal-not-active]
+
+**問題**：ゲートウェイがWALを開けなかったため、インメモリバッファにフォールバックしました。ログは引き続き流れますが、クラッシュからは保護されません。
+
+**症状**：
+
+* `fedLogsWal.enabled: true`を設定しましたが、ゲートウェイのログに`✓ WAL ingest path ACTIVE`が表示されません。
+* `wal_degraded` 1です。
+
+**解決**：
+
+1. インストールを照合します：
+
+   * **Fluxなしでインストールされ、`wal-data`マウントまたはPVCがない場合：**設定は更新されましたが、Helmのアップグレードは実行されていません。WALを有効にして`helm upgrade`を実行してください。[Enable WAL](/docs/logs/federated-logs/write-ahead-log#enable) \[WALの有効化] の** Without Flux** \[Fluxなし] タブを参照してください。
+   * **Fluxなしでインストールされており、設定に`enabled: true`が残っている状態でボリュームが削除された場合：**`fedLogsWal.enabled: false`を設定するか、ボリュームを再度追加してください。
+   * **マウントが存在し、PVCが`Bound`であるが、依然として低下状態の場合：**`fedLogsWal.dir`がマウントパス`/var/wal`と一致するかどうかを確認します。一致する場合は、ゲートウェイポッドのログを添えて[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。
+
+2. 修正を確認するには、[Validate WAL is running \[WALが実行されていることの検証\]](/docs/logs/federated-logs/write-ahead-log#validate-enable)を再実行し、すべてのポッドで`wal_degraded`が0であることを確認してください。
+
+### ログフォワーダーがHTTP 503またはgRPC UNAVAILABLEを受け取ります [#wal-503]
+
+**問題**：WALボリュームが`disk_high_watermark`（デフォルトでは0.85）に達したため、ゲートウェイはディスク上のデータをアップロードするまで新しいレコードを拒否します。この拒否は再試行可能です。フォワーダーはレコードを独自のバッファに保持して再試行するため、フォワーダーのバッファが不足するか再試行回数の上限に達しない限り、何も失われません。ゲートウェイポッド上のすべてのパーティションは1つのWALボリュームを共有するため、ウォーターマークはそれらの合計使用量に適用されます。
+
+**症状**：
+
+* ログフォワーダーが、ゲートウェイからのHTTP 503またはgRPC `UNAVAILABLE`を報告しています。
+* **Disk used %\[ディスク使用率（％）]**が`disk_high_watermark`付近です。
+
+**解決**：
+
+* **Oldest pending**\[最も古い保留中]が増加し続ける場合、S3へのアップロードがボトルネックになっています。[「ログがS3に遅れて到達し、WALバックログが増加し続ける」](#wal-backlog)の説明に従って、まずその問題を修正してください。
+* アップロードが追いついているにもかかわらず、バースト時にディスクがいっぱいになる場合、ピーク時のデータ量に対してボリュームが小さすぎます。`fedLogsWal.size`を増やすか、`disk_high_watermark`を調整するか、ゲートウェイレプリカをスケールアウトしてください。
+
+### ログのS3への到達が遅れ、WALバックログが増加し続けます [#wal-backlog]
+
+**問題**：ゲートウェイはレコードを受け付けますが、十分な速度でS3にアップロードできません。
+
+**症状**：
+
+* **Pending segments** \[保留中のセグメント]および**Oldest pending** \[最古の保留中]が増加し続けます。
+* 新しいファイルがS3に遅れて到着するか、まったく到着しません。
+
+**解決**：
+
+1. ゲートウェイのログでS3エラーを確認します：
+
+   ```bash
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "accessdenied|putobject|throttl|slowdown|timeout"
+   ```
+
+   * **アクセス拒否：**ゲートウェイのIAMロールまたはバケットポリシーが変更されました。
+   * **タイムアウトまたはDNSエラー：**S3のVPCエンドポイントと、S3へのクラスタのネットワークパスを確認します。
+   * **スロットリング（`SlowDown`）：**S3はプレフィックスへのrequestsをレート制限しています。チューニングのガイダンスについては、[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。
+
+2. S3エラーがない場合は、ゲートウェイポッドのCPUを確認してください。高い場合は、ゲートウェイレプリカをスケールアウトしてください。
+
+<Callout variant="important">
+バックログをクリアするためにゲートウェイポッドを再起動しないでください。再起動するとWALボリュームが削除され、それに伴いバックログも削除されます。
+</Callout>
+
+### ポッドの再起動、ロールアウト、スケールイン、またはノードの損失後にログが欠落する [#wal-logs-missing]
+
+**問題**：WALはプロセスやコンテナのクラッシュからレコードを保護しますが、ポッドの喪失からは保護しません。ポッドがシャットダウンすると、ゲートウェイは終了猶予期間内にそのWALをS3にアップロードします。ポッドの終了時にまだディスク上にあるレコードは、そのボリュームとともに失われます。詳細については、[「Federated Logsの先行書き込みログ」](/docs/logs/federated-logs/write-ahead-log)の耐久性境界を参照してください。
+
+**症状**：
+
+* ある時間枠のログが欠落しており、そのギャップがゲートウェイのポッドの交換と一致しています。
+* **Undrained at shutdown**が0より大きいです。これはレコードではなく、セグメントをカウントします。
+
+**解決**：
+
+何がポッドを置き換えたかを調べ、その原因に対処してください：
+
+<table>
+<thead>
+<tr>
+<th>
+原因
+</th>
+
+<th>
+アクション
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+シャットダウン時のアップロードに猶予期間とほぼ同じ時間がかかりました
+</td>
+
+<td>
+ポッドの終了猶予期間を、観測されたシャットダウンアップロード時間より長くしてください
+</td>
+</tr>
+
+<tr>
+<td>
+シャットダウン中にS3に到達できませんでした
+</td>
+
+<td>
+[「ログがS3に遅れて到達し、WALバックログが増加し続ける」](#wal-backlog)で説明されているように、S3アクセスを修正してください。スタックしたポッドが猶予期間全体にわたって保持されるのではなく、迅速に解放されるように`drain_no_progress_timeout`を設定してください。
+</td>
+</tr>
+
+<tr>
+<td>
+バックログが存在する状態でのロールアウトまたはスケールイン
+</td>
+
+<td>
+ロールアウトまたはスケールインする前に、**Pending segments**\[保留中のセグメント]が0になるまで待機してください。
+</td>
+</tr>
+
+<tr>
+<td>
+ノードの障害または強制的なポッドの削除
+</td>
+
+<td>
+アクションは不要です。WALはポッドの喪失を防ぐものではないため、これは想定された動作です。
+</td>
+</tr>
+</tbody>
+</table>
+
+### 隔離されたセグメントが0より大きいです。 [#wal-quarantined]
+
+**問題**：ゲートウェイが一部のセグメントのアップロードの再試行を停止しました。それらのレコードは依然としてポッドのWALボリュームに残っていますが、S3には到達せず、ポッドが削除されると失われます。
+
+**症状**：
+
+* 1つ以上のポッドで、**Quarantined segments**\[隔離されたセグメント]が0より大きいです。
+
+**解決**：
+
+1. ポッドを削除したり再起動したりしないでください。
+2. [New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。ポッド名、隔離が開始された時刻、その時間帯のゲートウェイポッドのログ、および[「Monitor WAL health\[WALヘルスのモニター\]」](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)でのクエリの出力を含めてください。
+
+## サポートのために収集する情報 [#support-information]
+
+ここの解決策で問題が解決しない場合は、[New Relicサポートにお問い合わせください](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket)。診断に役立てるため、以下の情報を含めてください：
+
+* クエリを実行している**セットアップ名**、**AWSリージョン**、および**パーティション**。
+* `data-processing.tf`および`federated-logs.tf`のTerraformコード。
+* ゲートウェイのセットアップの詳細：Agent ControlがFluxを使用して実行されているか、使用せずに（fluxless）実行されているか、フリートの詳細、およびロードバランサー。
+* クラスタの詳細。
+* セットアップしたルーティングおよびパーティションルールを含む、デプロイされたゲートウェイの設定。
+* ログソースのエージェントの詳細とエージェント設定。
+* ゲートウェイポッドのログ。これらをNew Relicに送信するには、infrastructureエージェントを使用してください。
+* Flinkジョブのログ。これらはCloudWatchにあるため、CloudWatchオブザーバビリティを統合して収集してください。
+* 影響を受ける時間枠の[Federated Logsダッシュボード](/docs/logs/federated-logs/monitor-setup-health#health)のスクリーンショット。`federated-logs.tf`で`enable_dashboard`が`true`であることを確認してください。
+* S3バケット内にデータが存在するかどうか、およびS3パーティションのファイル構造。
+* コミットの問題については、影響を受ける時間枠の[「コミットの失敗」](#commits-fail)にあるクエリの出力。
+* [WALを有効にしている](/docs/logs/federated-logs/write-ahead-log#enable)場合は、該当する時間枠の[WALヘルスのモニター](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)からのクエリの出力を含めてください。
