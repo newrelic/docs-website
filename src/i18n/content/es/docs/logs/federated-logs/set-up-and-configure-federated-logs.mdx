@@ -1,0 +1,493 @@
+---
+title: Instalar y configurar logs federados
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'Set up Federated Logs: deploy a Pipeline Control gateway, provision AWS resources with Terraform, and verify your log data is queryable from New Relic.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Siga esta guía para configurar <DNT>Federated Logs</DNT>, aprovisionar los recursos de AWS que almacenan los datos de logs y verificar que los datos fluyan hacia New Relic.
+
+## Compatibilidad y requisitos [#requirements]
+
+### Soportado [#supported]
+
+* Regiones de AWS: `us-west-2` y `ap-south-1`
+* Fuentes de logs: agente APM de New Relic, agente de infraestructura, agente de Kubernetes, <DNT>Fluent Bit</DNT>, <DNT>Fluentd</DNT> y <DNT>OpenTelemetry Collector</DNT>. Para ver las versiones compatibles, consulte la [matriz de compatibilidad en Modificar la configuración del agente](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/#compatibility-matrix-supported-agents-and-versions).
+
+<Callout variant="tip">
+Si necesita una región que aún no es compatible, consulte las [regiones compatibles](/docs/logs/federated-logs/introduction-federated-logs#regions) para solicitar una nueva.
+</Callout>
+
+### Requisitos previos [#prerequisites]
+
+* Un <InlinePopover type="licenseKey" />y <InlinePopover type="userKey" />de New Relic. Si aún no los tiene, puede crearlos durante la configuración.
+* <DNT>Pipeline Control gateway</DNT> versión 3.2.0 o posterior desplegada. Consulte [Configurar y desplegar el gateway de Control de pipelines](/docs/new-relic-control/pipeline-control/gateway/set-up-and-deploy-pipeline-control/).
+* Orígenes de logs configurados para enviar datos a <DNT>Pipeline Control gateway</DNT>. Consulte [Modificar la configuración del agente](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/).
+* Una cuenta de AWS con permisos para crear roles de IAM, buckets de S3, colas de SQS, catálogos de Glue y aplicaciones de Flink en la región elegida.
+* <DNT>AWS CLI</DNT>, Python 3 y <DNT>Terraform</DNT> versión 1.6 o posterior instalados.
+
+<Callout variant="important">
+Si desplegó el gateway sin Flux, aún puede configurar <DNT>Federated Logs</DNT> y crear particiones. No utilice la UI de control de flota para instalar o actualizar agentes, ya que esas operaciones no funcionan en este modo. Para obtener más detalles, consulte [Instalar el gateway de Control de pipelines sin Flux](/docs/new-relic-control/pipeline-control/gateway/install-gateway-without-flux/).
+</Callout>
+
+### Permisos [#permissions]
+
+De forma predeterminada, los roles <DNT>**All product admin**</DNT>, <DNT>**Standard user**</DNT> y <DNT>**Read only**</DNT> pueden ver las configuraciones y particiones de <DNT>Federated Logs</DNT>. Solo <DNT>**All product admin**</DNT> también puede crearlas, editarlas y eliminarlas.
+
+Si desea [crear un rol personalizado](/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#roles) y asignarle capacidades específicas de <DNT>Federated Logs</DNT>, utilice cualquiera de los siguientes métodos:
+
+* **NerdGraph**: [cree un rol personalizado con alcance de cuenta a través de NerdGraph](/docs/apis/nerdgraph/examples/nerdgraph-manage-groups/#account-scoped-role) y agregue los ID de permiso de la siguiente tabla a la matriz `permissionIds`.
+* **UI**: [cree un nuevo rol personalizado](/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#roles) o edite uno existente para agregar la capacidad <DNT>Federated Logs</DNT> de la sección <DNT>**Logs**</DNT>.
+
+<Callout variant="important">
+Algunas capacidades otorgan un acceso más amplio que otras. Por ejemplo, **Delete** también otorga acceso de lectura y modificación. Si solo desea otorgar una capacidad más restringida, seleccione esa capacidad específica en lugar de **Delete**.
+</Callout>
+
+La siguiente tabla enumera cada ID de permiso y lo que otorga:
+
+<table>
+<thead>
+<tr>
+<th>
+Capacidad
+</th>
+
+<th>
+ID de permiso
+</th>
+
+<th>
+Descripción
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Read**</DNT>
+</td>
+
+<td>
+`federated_log.read.setup`
+</td>
+
+<td>
+Ver <DNT>Federated Logs</DNT> configuraciones
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Modify**</DNT>
+</td>
+
+<td>
+* `federated_log.create.setup`
+* `federated_log.update.setup`
+* `federated_log.read.setup`
+* `federated_log.create.partition`
+</td>
+
+<td>
+Vea, cree y edite configuraciones de <DNT>Federated Logs</DNT>
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Delete**</DNT>
+</td>
+
+<td>
+* `federated_log.delete.setup`
+* `federated_log.read.setup`
+</td>
+
+<td>
+Ver y eliminar configuraciones de <DNT>Federated Logs</DNT>
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Read**</DNT>
+</td>
+
+<td>
+`federated_log.read.partition`
+</td>
+
+<td>
+Ver particiones de <DNT>Federated Logs</DNT>
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Modify**</DNT>
+</td>
+
+<td>
+* `federated_log.create.partition`
+* `federated_log.update.partition`
+* `federated_log.read.partition`
+</td>
+
+<td>
+Ver, crear y editar particiones de <DNT>Federated Logs</DNT>
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Delete**</DNT>
+</td>
+
+<td>
+* `federated_log.delete.partition`
+* `federated_log.read.partition`
+</td>
+
+<td>
+Ver y eliminar <DNT>Federated Logs</DNT> particiones
+</td>
+</tr>
+</tbody>
+</table>
+
+## Configuración [#setup]
+
+<Steps>
+<Step>
+### Iniciar el flujo guiado [#start-guided-flow]
+
+Desde la plataforma New Relic, vaya a <DNT>**Logs &gt; Federated Logs**</DNT> e inicie una nueva configuración.
+</Step>
+
+<Step>
+### Ingrese los detalles [#enter-details]
+
+Elija la cuenta desde la que desea consultar los datos de log, asigne un nombre a la configuración, seleccione una flota de gateway de Control de pipelines para usar y establezca el período de retención. La cuenta de una configuración existente no se puede cambiar.
+
+El período de retención es el tiempo que se conservan los datos de log antes de que se eliminen del bucket de S3. El valor predeterminado es 30 días. En su lugar, para conservar los datos de forma indefinida, desactive la retención de datos al [aprovisionar recursos](#provision-resources).
+
+El progreso se guarda automáticamente como borrador después de ingresar un nombre de configuración.
+</Step>
+
+<Step>
+### Aprovisionar recursos [#provision-resources]
+
+Esto crea los recursos de AWS que almacenan y procesan los datos de logs federados, que incluyen un bucket de S3, una cola de SQS, un catálogo de Glue, un trabajo de Flink y roles de IAM. Siga las instrucciones en pantalla para aprovisionarlos, teniendo en cuenta lo siguiente:
+
+1. Copie la licencia exportada y los valores de la clave de API y ejecútelo en cualquier máquina o pipeline de CI/CD donde esté instalado Terraform. Las necesitará como variables de entorno para ejecutar los archivos de Terraform.
+
+2. Descargue `data-processing.tf` y `federated-logs.tf`. Si la flota ya tiene una configuración de <DNT>Federated Logs</DNT>, solo `federated-logs.tf` está disponible, porque aplicó `data-processing.tf` a esa flota anteriormente.
+
+3. Actualice los archivos. Los archivos que actualice dependen de la flota y la cuenta de almacenamiento:
+
+   * **Si la configuración usa una nueva flota,** actualice ambos archivos.
+   * **Si la configuración usa una flota existente y una cuenta de almacenamiento que ya tiene una configuración de <DNT>Federated Logs</DNT>,** actualice solo `federated-logs.tf`.
+   * **Si la configuración usa una flota existente y una cuenta de almacenamiento nueva,** actualice el `federated-logs.tf` descargado y el `data-processing.tf` que ya se aplicó a esa flota.
+
+   En `data-processing.tf`, actualice los siguientes campos:
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   Campo
+   </th>
+
+   <th>
+   Descripción
+   </th>
+
+   <th>
+   Ejemplo
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `auth_mode`
+   </td>
+
+   <td>
+   Ya sea que el gateway se autentique en AWS mediante IRSA (roles de IAM para cuentas de servicio) o la identidad de pod de EKS
+   </td>
+
+   <td>
+   `"irsa"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `k8s_namespace`
+   </td>
+
+   <td>
+   El namespace de Kubernetes donde se ejecuta su <DNT>Pipeline Control gateway</DNT>
+   </td>
+
+   <td>
+   `"newrelic"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `k8s_service_account_name`
+   </td>
+
+   <td>
+   La cuenta de servicio de Kubernetes que usan los pods del gateway
+   </td>
+
+   <td>
+   `"pipeline-control-gateway"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `oidc_provider_arn`
+   </td>
+
+   <td>
+   El ARN del proveedor de OIDC de IAM del clúster. Obligatorio si `auth_mode = "irsa"`
+   </td>
+
+   <td>
+   `"arn:aws:iam::123456789012:oidc-provider/..."`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `cluster_name`
+   </td>
+
+   <td>
+   El nombre del clúster. Obligatorio si `auth_mode = "pod_identity"`
+   </td>
+
+   <td>
+   `"my-cluster"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `allowed_source_account_ids`
+   </td>
+
+   <td>
+   Solo es necesario si el gateway y el almacenamiento están en diferentes cuentas de AWS. Enumere el ID de cada cuenta de AWS donde cree un destino de almacenamiento.
+   </td>
+
+   <td>
+   `["111111111111"]`
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+   En `federated-logs.tf`, actualice los siguientes campos si desea cambiar los valores predeterminados:
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   Campo
+   </th>
+
+   <th>
+   Descripción
+   </th>
+
+   <th>
+   Ejemplo
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `data_retention_enabled`
+   </td>
+
+   <td>
+   Controla si los datos más antiguos que el período de retención se eliminan de forma permanente del bucket de S3. El valor predeterminado es `true`. Para conservar los datos indefinidamente, establezca este valor en `false`. Entonces, el período de retención no tiene efecto.
+   </td>
+
+   <td>
+   `false`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `enable_dashboard`
+   </td>
+
+   <td>
+   Controla si Terraform aprovisiona un dashboard que ofrece una vista de extremo a extremo del estado del pipeline a través de métricas de S3, SQS y Flink. El valor predeterminado es `true`. Para omitir el dashboard, establezca este campo en `false`.
+   </td>
+
+   <td>
+   `false`
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+4. En la máquina o el pipeline de CI/CD donde Terraform está instalado, aplique `data-processing.tf` y luego `federated-logs.tf`:
+
+   * **Si el gateway y el almacenamiento están en la misma cuenta de AWS,** use las mismas credenciales para ambos archivos.
+
+   * **Si el gateway y el almacenamiento están en diferentes cuentas de AWS,** aplique `data-processing.tf` con las credenciales de la cuenta donde se ejecuta el gateway. Luego, aplique `federated-logs.tf` con las credenciales de la cuenta donde cree el destino de almacenamiento.
+
+   * **Si agrega una configuración a una flota existente donde ya se aplicó `data-processing.tf`,** verifique si el ID de su cuenta de almacenamiento está en el campo `allowed_source_account_ids` de `data-processing.tf`:
+
+     * Si no es así, agréguelo y vuelva a aplicar `data-processing.tf` con las credenciales de la cuenta del gateway. Luego, aplique `federated-logs.tf`.
+     * Si es así, aplique solo `federated-logs.tf`.
+
+   ```bash
+   cd <PATH_TO_TERRAFORM_DIRECTORY>
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+
+   Al ejecutar `federated-logs.tf` se imprime el ID de configuración en la terminal. Guárdelo para probar la configuración más adelante.
+
+5. Si establece el `auth_mode` en `irsa` en `data-processing.tf` y desplegó el gateway sin Flux, otorgue a los pods del gateway acceso a AWS anotando la cuenta de servicio y luego reiniciando los pods.
+
+   a. Utilice la salida `base_role_arn` que imprime `terraform apply` para `data-processing.tf`:
+
+   ```bash
+   kubectl annotate serviceaccount <SERVICE_ACCOUNT_NAME> -n <NAMESPACE> \
+     eks.amazonaws.com/role-arn=<base_role_arn output> --overwrite
+   ```
+
+   b. Para aplicar la anotación, reinicie los pod:
+
+   ```bash
+   kubectl rollout restart deployment/<GATEWAY_DEPLOYMENT_NAME> -n <NAMESPACE>
+   ```
+
+Después de completar estos pasos, vuelva al flujo guiado en New Relic y continúe en [Establecer condición de enrutamiento](#routing-condition).
+</Step>
+
+<Step>
+### Establecer condición de enrutamiento [#routing-condition]
+
+Las condiciones de enrutamiento definen qué logs enruta el gateway al almacenamiento federado. Cada configuración obtiene una partición predeterminada, y este paso establece la condición de enrutamiento.
+
+<Callout variant="tip">
+Sin una condición de enrutamiento, el gateway no enruta ningún log al almacenamiento federado. Los envía a New Relic como cualquier otro log.
+</Callout>
+
+Cada condición compara un atributo, como `severity_number` o `attributes["environment"]`, con un valor mediante `=`, `!=`, `>`, `<`, `>=` o `<=`. Combine varias condiciones con `AND` o `OR`.
+
+Algunos ejemplos de condiciones a considerar:
+
+* Para enrutar todos los logs al almacenamiento federado, use `true == true`.
+* Para enrutar solo los logs de error y fatales, utilice `severity_number >= 17`.
+* Para enrutar logs de un servicio específico, use `resource.attributes["service.name"] == "payment-service"`.
+
+Para administrar algunos de estos logs enrutados por separado, puede crear más particiones personalizadas dentro de la misma configuración más adelante. Consulte [Crear y administrar particiones de <DNT>Federated Logs</DNT> ](/docs/logs/federated-logs/manage-partitions).
+</Step>
+
+<Step>
+### Desplegar configuración [#deploy-configuration]
+
+Este paso despliega la configuración de <DNT>Pipeline Control gateway</DNT> actualizada, incluida la nueva condición de enrutamiento, en la flota de gateways. Siga las instrucciones en pantalla para completar el despliegue mediante <DNT>Fleet Control</DNT> y luego vuelva al flujo guiado para continuar.
+</Step>
+
+<Step>
+### Pruebe la configuración [#test-setup]
+
+Ejecute la comprobación de extremo a extremo para confirmar que los logs fluyan desde el bucket de S3 hasta New Relic. Si el gateway y el bucket de S3 están en la misma cuenta de AWS, siga las instrucciones en pantalla.
+
+Si están en cuentas separadas:
+
+1. Dentro del bloque `module "data_processing" { ... }` de `data-processing.tf`, agregue el siguiente argumento.
+
+   ```hcl
+   e2e_validation_config = {
+     enabled      = true
+     pcg_endpoint = "https://pcg.example.com"
+     test_payload = jsonencode({ message = "federated-logs e2e test", level = "info" })
+
+     vpc_config = {
+       subnet_ids         = ["subnet-xxxx", "subnet-yyyy"]
+       security_group_ids = ["sg-xxxx"]
+     }
+
+     setup_id      = "<newrelic_federated_logs_setup_id>"
+     nr_account_id = <YOUR_NR_ACCOUNT_ID>
+   }
+   ```
+
+2. Actualice los siguientes detalles:
+
+   * `vpc_config`: `subnet_ids` y `security_group_ids` para las subredes que pueden alcanzar el gateway.
+   * `pcg_endpoint`: el extremo del gateway.
+   * `setup_id`: el ID que guardó desde la terminal cuando ejecutó `federated-logs.tf` durante el paso [<DNT>**Provision resources**</DNT>](#provision-resources).
+   * `nr_account_id`: el ID de cuenta de New Relic.
+
+3. En el mismo directorio donde ejecutó `data-processing.tf` durante el paso [<DNT>**Provision resources**</DNT>](#provision-resources), ejecute `terraform apply`.
+
+4. Vuelva al flujo guiado e inicie la prueba.
+
+<Callout variant="tip">
+Si la prueba falla, confirme que la configuración de Terraform se aplicó correctamente, que el despliegue del gateway se completó sin errores y que los roles de IAM de AWS tienen los permisos correctos. Para obtener ayuda, consulte [Solucionar problemas de <DNT>Federated Logs</DNT>](/docs/logs/federated-logs/troubleshooting).
+</Callout>
+</Step>
+</Steps>
+
+## Confirme que los datos estén fluyendo [#confirm-data]
+
+A los pocos minutos de una prueba exitosa, en <DNT>**Logs &gt; Federated Logs**</DNT> la configuración muestra un estado **Active**. Confirme que los logs están llegando a New Relic:
+
+* En la UI de <DNT>**Logs**</DNT>, ejecute `FROM Log_federated SELECT count(*) SINCE 30 minutes ago` y confirme que el recuento es mayor que 0.
+* La partición predeterminada de la configuración aparece bajo <DNT>**Logs &gt; Data Partitions &gt; Federated Logs**</DNT>. Consulte [Crear y administrar particiones de <DNT>Federated Logs</DNT> ](/docs/logs/federated-logs/manage-partitions)para saber qué puede hacer allí.
+* Si no estableció `enable_dashboard` en `false` durante [<DNT>**Provision resources**</DNT>](#provision-resources), vaya a [one.newrelic.com/dashboards](https://one.newrelic.com/dashboards) y busque el dashboard de la configuración, llamado `Federated Logs - <YOUR_SETUP_NAME>`.
+
+Si estas comprobaciones fallan, consulte [Solucionar problemas de <DNT>Federated Logs</DNT>](/docs/logs/federated-logs/troubleshooting).
+
+<Callout variant="important">
+No edite la configuración de <DNT>Federated Logs</DNT> directamente desde la UI de <DNT>Pipeline Control</DNT>. Utilice los flujos guiados de la configuración de <DNT>Federated Logs</DNT> para realizar cambios de configuración.
+</Callout>
+
+## Artículos relacionados [#related-articles]
+
+<DocTiles>
+<DocTile title="Consulta de Federated Logs" path="/docs/logs/federated-logs/query-federated-logs">
+Realice una consulta de los Logs Federados desde la UI de Logs o con NRQL desde cualquier lugar de la plataforma de New Relic.
+</DocTile>
+
+<DocTile title="Crear y administrar particiones de Federated Logs" path="/docs/logs/federated-logs/manage-partitions">
+Cree, vea, edite y pause particiones, y comprenda cómo el orden de enrutamiento determina el destino de los logs.
+</DocTile>
+
+<DocTile title="Administrar configuraciones de logs federados" path="/docs/logs/federated-logs/manage-setups">
+Vea el estado y la salud de las configuraciones, pause o reanude el enrutamiento y dé de baja una configuración que ya no necesite.
+</DocTile>
+
+<DocTile title="Resolución de problemas de logs federados" path="/docs/logs/federated-logs/troubleshooting">
+Diagnostique y resuelva problemas de configuración, operativos, de trabajos de Flink y del log de escritura anticipada.
+</DocTile>
+</DocTiles>
