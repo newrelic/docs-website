@@ -131,6 +131,37 @@ test('reports a translation that does not compile as errored without writing it'
   expect(writes).toEqual(0);
 });
 
+test('keeps version numbers in the file name', async () => {
+  const zip = new AdmZip();
+  const file = 'src/content/docs/rn/node-browser-runtime-3.0.264.mdx';
+  zip.addFile(`ja-JP/${file}`, Buffer.from('<p>x</p>'));
+  const written = [];
+
+  const { fetchAndDeserializeFiles } = await esmock(
+    '../fetch-and-deserialize.mjs',
+    {
+      'node-fetch': async () => ({
+        status: 200,
+        buffer: async () => zip.toBuffer(),
+      }),
+      '../deserialize-html.mjs': async () => 'texto',
+      '../utils/vendor-request.mjs': { getAccessToken: async () => 'token' },
+      '../utils/translation-monitoring.js': {
+        trackTranslationError: async () => {},
+        TRACKING_TARGET: {},
+      },
+      '../utils/create-directories.js': () => {},
+      'to-vfile': { default: { writeSync: (f) => written.push(f.path) } },
+    }
+  );
+
+  await fetchAndDeserializeFiles({ locale: 'ja-JP', fileUris: [file] });
+
+  expect(written).toEqual([
+    'src/i18n/content/jp/docs/rn/node-browser-runtime-3.0.264.mdx',
+  ]);
+});
+
 // a page that switches a locale to human translation (`translate: [jp]`) can
 // still have an older machine job for it. Its download used to overwrite the
 // human translation, e.g. agentic-ai/mcp/overview.mdx in #26455.
