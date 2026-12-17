@@ -1,0 +1,349 @@
+---
+title: Logs de escritura anticipada para logs federados
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Add a local disk buffer to your Pipeline Control gateway pods so that a process crash does not lose Federated Logs data before it reaches S3.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+De forma predeterminada, el <DNT>Pipeline Control gateway</DNT> retiene los registros entrantes en la memoria mientras los agrupa antes de escribirlos en S3. Si el proceso del gateway falla, se pierden todos los registros de ese búfer en memoria. Write-Ahead Log (WAL) soluciona esto: los registros entrantes se escriben en un disco local en cada pod antes de agruparse y enviarse a S3. Si el proceso falla, el gateway lee el disco al reiniciarse y envía los registros no escritos a S3.
+
+<Callout variant="important">
+**Límite de durabilidad.** El disco WAL es un volumen efímero por pod —se elimina cuando se elimina el pod. Protege contra fallas del proceso y del contenedor. Cuando el pod se reinicia, el gateway los recupera y los envía a S3. **No** protege contra la pérdida del pod: si un nodo falla o el pod se elimina antes de que se complete el drenaje de apagado, los registros que aún no habían llegado a S3 se pierden junto con el volumen. En un apagado ordenado, el gateway vacía el WAL a S3 dentro del período de gracia de terminación del pod. Si el período de gracia expira antes de que se complete el drenaje, el pod recibe un SIGKILL y se pierden los registros no drenados.
+</Callout>
+
+WAL está deshabilitado de forma predeterminada y es opcional. Federated Logs funciona sin esto. Habilítelo cuando la durabilidad ante fallas del proceso importe más que el costo adicional de AWS de un volumen de Amazon Elastic Block Store (EBS) por pod, o cuando necesite un búfer local para absorber registros durante períodos de lentitud de S3.
+
+## Compatibilidad y requisitos [#requirements]
+
+### Soportado
+
+* Logs federados en AWS, Amazon Elastic Kubernetes Service (EKS).
+* Modos de instalación Flux y sin Flux (solo configuración).
+
+### No soportado
+
+* Clúster de Kubernetes no EKS. WAL requiere el controlador de la interfaz de almacenamiento de contenedores (CSI) de AWS EBS, que es específico de EKS.
+* Proveedores de cloud que no son de AWS.
+
+### Necesita
+
+* Una configuración de Federated Logs en funcionamiento (gateway instalado, Terraform aplicado, enrutamiento desplegado)
+* Un clúster de EKS con un proveedor de OpenID Connect (OIDC) de AWS Identity and Access Management (IAM) asociado
+* AWS CLI, `kubectl` y `eksctl` instalados
+
+## Configurar requisitos previos de almacenamiento [#storage-prereqs]
+
+El disco WAL es un volumen EBS real. Antes de poder habilitar WAL, el clúster necesita la siguiente infraestructura de almacenamiento. Esta es una configuración única por clúster. Si el clúster ya tiene un controlador EBS CSI en funcionamiento y una StorageClass `gp3-pcg-wal`, vaya a [Habilitar WAL](#enable).
+
+### 1. Busque el proveedor de OIDC del clúster [#oidc]
+
+```bash
+aws eks describe-cluster \
+  --name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --query 'cluster.identity.oidc.issuer' \
+  --output text
+# Returns: https://oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID
+```
+
+Confirme que existe un proveedor OIDC de IAM para el clúster. Si lo siguiente no devuelve nada, cree uno:
+
+```bash
+aws iam list-open-id-connect-providers \
+  --query "OpenIDConnectProviderList[?contains(Arn,'YOUR_OIDC_ID')].Arn" \
+  --output text
+
+# If empty, create one:
+eksctl utils associate-iam-oidc-provider \
+  --cluster YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --approve
+```
+
+### 2. Cree un rol de IAM para el controlador CSI de EBS [#irsa]
+
+Cree un archivo de política de confianza (`ebs-csi-trust.json`) que permita a la cuenta de servicio del controlador CSI de EBS asumir el rol. Reemplace todos los marcadores de posición con sus valores.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::YOUR_AWS_ACCOUNT_ID:oidc-provider/oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:sub": "system:serviceaccount:kube-system:ebs-csi-controller-sa",
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:aud": "sts.amazonaws.com"
+        }
+      }
+    }
+  ]
+}
+```
+
+Cree el rol y adjunte la política de CSI de EBS administrada por AWS:
+
+```bash
+aws iam create-role \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --assume-role-policy-document file://ebs-csi-trust.json
+
+aws iam attach-role-policy \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+```
+
+### 3. Instalar el controlador CSI de EBS [#install-driver]
+
+```bash
+aws eks create-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --service-account-role-arn arn:aws:iam::YOUR_AWS_ACCOUNT_ID:role/YOUR_EBS_CSI_ROLE_NAME
+
+aws eks wait addon-active \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver
+```
+
+### 4. Cree la StorageClass `gp3-pcg-wal` [#storageclass]
+
+El gateway aprovisiona el volumen WAL de cada pod desde una StorageClass llamada `gp3-pcg-wal`. Crearlo:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-pcg-wal
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
+EOF
+```
+
+### 5. Validar los requisitos previos [#validate-prereqs]
+
+```bash
+# EBS CSI add-on is ACTIVE and using your IAM role
+aws eks describe-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --query 'addon.{status:status,role:serviceAccountRoleArn}'
+
+# Driver pods are Running
+kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+
+# Service account is annotated with the IAM role
+kubectl -n kube-system get sa ebs-csi-controller-sa \
+  -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
+
+# StorageClass exists
+kubectl get sc gp3-pcg-wal
+```
+
+<Callout variant="tip">
+Si el controlador CSI de EBS registra `Retrieving IMDS metadata failed … context deadline exceeded`, esto es inofensivo. Las credenciales provienen del rol de IAM y la topología de volumen proviene de las etiquetas de nodo de Kubernetes, por lo que el aprovisionamiento sigue funcionando.
+
+Para verificar que la StorageClass `gp3-pcg-wal` realmente pueda aprovisionar un volumen, vincule una PersistentVolumeClaim (PVC) desechable a esta. Debido a que StorageClass utiliza `WaitForFirstConsumer`, el volumen se vincula únicamente después de que se programe un pod que lo utilice —el PVC permanece en `Pending` hasta entonces.
+</Callout>
+
+## Modos de instalación [#flux-vs-fluxless]
+
+La forma en que instaló <DNT>Agent Control</DNT> determina si habilitar WAL requiere una actualización de Helm:
+
+|                                                    | Configuración simplificada                                                                                       | chart de Helm                                                                        |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **Con Flux** (CD de Control de agentes habilitado) | ✅ Gestiona tanto la configuración del exportador como el volumen EBS. Un cambio, no es necesario actualizar Helm | ❌ No requerido                                                                       |
+| **Sin Flux** (modo de solo configuración)          | ✅ Gestiona solo la configuración del exportador                                                                  | ✅ Obligatorio. También debe ejecutar `helm upgrade` para aprovisionar el volumen EBS |
+
+Los requisitos previos de almacenamiento en [Configurar los requisitos previos de almacenamiento](#storage-prereqs) son necesarios para ambos modos.
+
+## Habilitar WAL [#enable]
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="enable-flux">Con Flux</TabsBarItem> <TabsBarItem id="enable-fluxless">Sin Flux</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="enable-flux">
+### Paso 1: actualice la configuración simplificada [#enable-flux-config]
+
+En <DNT>Fleet Control</DNT>, abra la configuración simplificada del agente de gateway y agregue un bloque `fedLogsWal` de nivel superior al mismo nivel que `version` y `autoscaling`, sin anidarlo dentro de ninguno de los dos:
+
+```yaml
+version: "YOUR_GATEWAY_VERSION"
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 60
+fedLogsWal:
+  enabled: true
+  dir: /var/wal
+  fsync_interval: 5s
+  disk_high_watermark: 0.9
+  drain_no_progress_timeout: 30s
+  size: 10Gi
+```
+
+Guardar y **Deploy**. Control de agentes aplica la configuración y aprovisiona el volumen EBS automáticamente. No es necesario actualizar Helm.
+</TabsPageItem>
+
+<TabsPageItem id="enable-fluxless">
+### Paso 1: actualice la configuración simplificada [#enable-fluxless-config]
+
+En <DNT>Fleet Control</DNT>, abra la configuración simplificada del agente de gateway y agregue el mismo bloque `fedLogsWal` anterior. Guardar y **Deploy**.
+
+Esto configura el exportador para usar `/var/wal`, pero el disco aún no está montado. Hasta que se complete el paso 2, el gateway detecta el volumen faltante y recurre a un búfer en memoria, y registra una advertencia de que los registros no persisten en el disco. Simplemente no cuenta con durabilidad de WAL hasta que se monta el volumen.
+
+### Paso 2: aprovisionar el volumen EBS con Helm [#enable-fluxless-helm]
+
+Agregue `fedLogsWal` a los valores de Helm del gateway y actualice la versión:
+
+```yaml
+# pipeline-control-gateway-values.yaml
+fedLogsWal:
+  enabled: true
+  size: 10Gi
+```
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --values pipeline-control-gateway-values.yaml \
+  --set fedLogsWal.enabled=true --set fedLogsWal.size=10Gi \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+
+Esto agrega al despliegue el volumen EBS efímero por pod, el montaje `/var/wal` y un contexto de seguridad `fsGroup` (que establece la propiedad de grupo del volumen para que el proceso del gateway pueda escribir en él).
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### Referencia de campos de configuración [#config-fields]
+
+\| Campo | Se aplica a | Qué controla | Predeterminado | | --- | --- | --- | | `enabled` | Exporter (+ chart de Helm en Flux) | Activar o desactivar WAL | `false` | | `dir` | Exporter | Directorio de WAL dentro del contenedor. Debe coincidir con la ruta de montaje del chart. | `/var/wal` | | `fsync_interval` | Exporter | Con qué frecuencia se sincroniza el WAL en el disco | `5s` | | `disk_high_watermark` | Exporter | Cuando el disco de WAL se llena por completo, los registros entrantes no tienen a dónde ir y se pierden. Esta configuración evita eso. Cuando el disco alcanza este porcentaje de capacidad (expresado como decimal, `0.9` significa 90 %), el gateway devuelve `HTTP 503` / `gRPC UNAVAILABLE` al reenviador de logs en lugar de aceptar los registros. El reenviador mantiene esos registros en su propio búfer y vuelve a intentarlo. El gateway utiliza el margen de capacidad para enviar los registros existentes a S3. Un valor más alto proporciona más capacidad de búfer, pero menos margen de seguridad antes de que el disco se desborde. | `0.85` | | `drain_no_progress_timeout` | Exporter | Cuando un pod se apaga, el gateway intenta enviar todos los registros de WAL restantes a S3 antes de detenerse. Si S3 es inaccesible, esto se atasca. El pod espera todo su período de gracia de apagado de Kubernetes, luego se detiene de forma forzada y el volumen de WAL se elimina con el pod. Los registros se pierden independientemente de cuánto tiempo haya esperado. Esta configuración limita el tiempo que espera el gateway cuando no se avanza, por lo que un apagado atascado libera el pod rápidamente en lugar de retenerlo durante todo el período de gracia. Establezca un valor positivo como `30s`. El valor predeterminado `0` (esperar indefinidamente) está diseñado para volúmenes persistentes —si el pod se reinicia, el volumen sobrevive y el drenaje se reanuda. WAL utiliza un volumen EBS efímero que se elimina con el pod, por lo que `0` no ofrece ningún beneficio aquí. | `0` (esperar indefinidamente) | | `size` | Chart de Helm | Tamaño del volumen EBS de WAL de cada pod | `10Gi` |
+
+### Validar que WAL esté en ejecución [#validate-enable]
+
+```bash
+# Pods are Running
+kubectl get pods -n YOUR_NAMESPACE -l app.kubernetes.io/name=pipeline-control-gateway
+
+# Each pod has a bound WAL volume
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data
+
+# The /var/wal mount is present
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="wal-data")]}{"\n"}'
+
+# WAL is active in the logs
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "WAL ingest path ACTIVE|Everything is ready"
+```
+
+Esperado: pod `Running`, `<pod>-wal-data` PVC por pod en estado `Bound` en `gp3-pcg-wal`, un montaje `/var/wal` y una línea de log `✓ WAL ingest path ACTIVE architecture=disk-wal-drain-s3` seguida de `Everything is ready`.
+
+Si la validación falla, o el WAL está activo pero los registros se retrasan o rechazan, consulte [Problemas de write-ahead log](/docs/logs/federated-logs/troubleshooting#wal-issues).
+
+Para monitorear el estado de WAL, consulte [Monitorear el estado de la configuración](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health).
+
+## Deshabilitar WAL [#disable]
+
+<Callout variant="important">
+Para instalaciones sin Flux, deshabilite la configuración **antes** de ejecutar la actualización de Helm. Eliminar el volumen EBS mientras la configuración aún tiene `enabled: true` hace que el gateway registre una advertencia y recurra al búfer en memoria.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="disable-flux">Con Flux</TabsBarItem> <TabsBarItem id="disable-fluxless">Sin Flux</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="disable-flux">
+### Paso 1: actualice la configuración simplificada [#disable-flux-config]
+
+Establezca `fedLogsWal.enabled: false` en la configuración simplificada (o elimine el bloque por completo) y despliegue:
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+Cuando `enabled: false`, el gateway se ejecuta en el búfer en memoria y no utiliza `/var/wal`. Todos los demás campos de `fedLogsWal` (`dir`, `fsync_interval`, `disk_high_watermark`, `drain_no_progress_timeout` y `size`) se ignoran. Control de agentes también elimina el volumen EBS a través de los valores del chart. No es necesario actualizar Helm.
+</TabsPageItem>
+
+<TabsPageItem id="disable-fluxless">
+### Paso 1: actualice la configuración simplificada [#disable-fluxless-config]
+
+Establezca `fedLogsWal.enabled: false` en la configuración simplificada y despliegue:
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+### Paso 2: eliminar el volumen EBS con Helm [#disable-fluxless-helm]
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --set fedLogsWal.enabled=false \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### Validar que WAL esté desactivado [#validate-disable]
+
+```bash
+# No wal-data volume mount
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[*].name}{"\n"}'
+
+# No WAL PVCs
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data || echo "no WAL PVCs"
+
+# Gateway is running on the direct-to-S3 path
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "S3 event-driven architecture ACTIVE|Everything is ready"
+```
+
+Esperado: ninguna entrada `wal-data` en la lista de volúmenes, ningún PVC de WAL y una línea de registro `✓ S3 event-driven architecture ACTIVE`. Los logs continúan llegando a S3 a través del búfer en memoria.
+
+## Artículos relacionados [#related-articles]
+
+<DocTiles>
+<DocTile title="Instalar y configurar logs federados" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Configure el pipeline de Federated Logs, aprovisione recursos de AWS y verifique que los datos fluyan.
+</DocTile>
+
+<DocTile title="Administrar configuraciones de logs federados" path="/docs/logs/federated-logs/manage-setups">
+Pause, elimine y monitoree el estado de las configuraciones de Federated Logs.
+</DocTile>
+</DocTiles>

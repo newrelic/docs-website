@@ -1,0 +1,224 @@
+---
+title: 페더레이티드 로그 아키텍처
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'Understand the AWS resources, architectural layers, and data flow behind Federated Logs.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+<DNT>Federated Logs</DNT> 사용자 계정 내에 프로비저닝된 AWS 리소스에 로그 데이터를 저장합니다. 동일한 리전에 있는 뉴렐릭 관리형 쿼리 엔진이 버킷에서 데이터를 읽어 쿼리에 응답하고 해당 데이터를 임시로 캐시합니다. 이 페이지에서는 <DNT>Federated Logs</DNT>이(가) 프로비저닝하는 리소스, 해당 리소스가 속한 계층, 로그가 사용자 환경에서 쿼리 결과로 전달되는 과정을 설명합니다.
+
+<img title="Federated Logs architecture diagram" alt="Architecture diagram showing log flow from your environment through Pipeline Control gateway to S3, and query flow from the New Relic query engine" src="/images/federated-logs-architecture-diagram.webp" />
+
+<figcaption>
+로그 데이터는 사용자 환경에서 파이프라인 컨트롤 게이트웨이를 통해 AWS 리소스로 전달됩니다. 뉴렐릭의 쿼리 엔진은 쿼리에 응답하기 위해 이를 제자리에서 읽습니다.
+</figcaption>
+
+## Federated 로그가 프로비저닝하는 리소스 [#resources]
+
+[<DNT>Federated Logs</DNT>을(를) 설정](/docs/logs/federated-logs/set-up-and-configure-federated-logs)하면 안내 흐름에 따라 사용자 환경에 맞춤화된 두 개의 <DNT>Terraform</DNT> 파일이 생성됩니다. 이를 실행하면 AWS 계정에 리소스가 프로비저닝됩니다. 이 두 파일은 범위와 프로비저닝하는 내용이 다릅니다.
+
+* `data-processing.tf` 게이트웨이가 실행되는 계정에서 게이트웨이 플릿당 한 번씩 실행됩니다. <DNT>SQS</DNT> 대기열과 데드 레터 대기열, <DNT>Flink</DNT> 애플리케이션, 그리고 게이트웨이의 <DNT>IAM</DNT> 역할을 프로비저닝합니다.
+* `federated-logs.tf` 데이터가 저장된 계정에서 설정당 한 번 실행됩니다. <DNT>S3</DNT> 버킷, <DNT>Glue</DNT> 데이터베이스 및 테이블, <DNT>EventBridge</DNT> 규칙, 그리고 데이터를 쓰고 읽는 역할을 프로비저닝합니다.
+
+이 두 파일은 동일한 AWS 계정 또는 서로 다른 계정에서 실행할 수 있습니다. 서로 다른 계정에서 실행되는 경우, 필요한 설정에 대해서는 [Provision resources \[리소스 프로비저닝\]](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources)을 참조해 주십시오.
+
+다음 표에는 각 리소스가 나열되어 있습니다:
+
+<table>
+<thead>
+<tr>
+<th>
+자원
+</th>
+
+<th>
+목적
+</th>
+
+<th>
+허가
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> 데이터 버킷**
+</td>
+
+<td>
+로그 데이터를 Parquet 파일 및 Iceberg 테이블 메타데이터로 저장합니다. 이곳은 Federated Logs\[페더레이티드 로그]의 기본 스토리지이며, 일일 보존 작업이 만료된 로그를 삭제하는 곳입니다.
+</td>
+
+<td>
+<DNT>Gateway</DNT>: 데이터 파일 쓰기<br /><DNT>Flink</DNT>: 테이블 메타데이터 쓰기<br /><DNT>Glue</DNT> 옵티마이저: 파일 재작성 및 삭제<br /><DNT>Query engine</DNT>: 읽기
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> 아티팩트 버킷**
+</td>
+
+<td>
+게이트웨이가 게이트웨이 파드 전체에서 열 유형을 일관되게 유지하는 데 사용하는 레코드와 <DNT>Glue</DNT> 유지 관리 작업을 위한 스크립트를 보관합니다. 이름은 `newrelic-fed-logs-<setup>-artifacts`입니다.
+</td>
+
+<td>
+<DNT>Gateway</DNT>: 읽기/쓰기<br /><DNT>Glue</DNT>: 읽기
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon EventBridge</DNT> 규칙**
+</td>
+
+<td>
+<DNT>S3</DNT> 버킷의 새로운 데이터 파일 이벤트를 <DNT>SQS</DNT> 대기열로 전달합니다.
+</td>
+
+<td>
+<DNT>S3</DNT>: 이벤트를 전송합니다<br /><DNT>SQS</DNT>: 수신합니다
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon SQS</DNT> 대기줄**
+</td>
+
+<td>
+새로운 로그 파일이 <DNT>S3</DNT>에 기록될 때 공지를 수신하므로, 시스템이 버킷을 지속적으로 스캔하지 않고도 메타데이터를 즉시 업데이트할 수 있습니다. 반복적인 시도 후에도 <DNT>Flink</DNT>이(가) 처리할 수 없는 공지를 위한 데드 레터 대기열이 포함되어 있습니다.
+</td>
+
+<td>
+<DNT>EventBridge</DNT>: 보내기<br /><DNT>Flink</DNT>: 받기/삭제
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>AWS Glue Data Catalog</DNT>**
+</td>
+
+<td>
+<DNT>Apache Iceberg</DNT> 테이블 정의를 저장합니다. 생성된 각 페더레이티드 로그 파티션은 카탈로그의 Iceberg 테이블 하나에 대응합니다.
+</td>
+
+<td>
+<DNT>Flink</DNT>: 읽기/쓰기<br /><DNT>Query engine</DNT>: 읽기
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon Managed Service for Apache Flink</DNT>**
+</td>
+
+<td>
+<DNT>SQS</DNT>의 파일 공지를 처리하고 Iceberg 테이블 메타데이터를 업데이트하는 스트리밍 작업을 실행하여, 새로운 로그 데이터를 쿼리할 수 있도록 합니다.
+</td>
+
+<td>
+<DNT>SQS</DNT>: 수신/삭제<br /><DNT>Glue</DNT>: 읽기/쓰기<br /><DNT>S3</DNT>: 데이터 파일 읽기, 테이블 메타데이터 쓰기
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>IAM</DNT> 역할 및 정책**
+</td>
+
+<td>
+쿼리를 실행할 수 있도록 뉴렐릭의 <DNT>Query engine</DNT>에 <DNT>S3</DNT> 버킷 및 <DNT>Glue Data Catalog</DNT>에 대한 읽기 권한을 부여해 주십시오.
+</td>
+
+<td>
+<DNT>Terraform</DNT> 설정 시 구성됩니다
+</td>
+</tr>
+</tbody>
+</table>
+
+<Callout variant="tip">
+이러한 리소스는 AWS 계정에서 실행되므로 표준 AWS 요금이 적용됩니다. 주요 지속 비용은 <DNT>S3</DNT> 스토리지, 항상 켜져 있는 <DNT>Amazon Managed Service for Apache Flink</DNT> 애플리케이션 및 <DNT>AWS Glue</DNT> 유지 관리 작업입니다. Glue 작업에는 압축, 스냅샷 보존, 고아 파일 삭제 및 만료된 로그를 삭제하는 일일 작업이 포함됩니다. 예상 로그 볼륨을 기반으로 비용을 추정하려면 [AWS 요금 설명서](https://aws.amazon.com/pricing/)를 참조하십시오.
+</Callout>
+
+## 계층 [#layers]
+
+<DNT>Federated Logs</DNT> 세 개의 계층으로 구성됩니다:
+
+<table>
+<thead>
+<tr>
+<th style={{ width: "200px" }}>
+계층
+</th>
+
+<th>
+포함 사항
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**데이터 플레인** (사용자 환경)
+</td>
+
+<td>
+로그를 생성하는 애플리케이션, 로그 전달자 또는 APM 에이전트, 선택적 미리 쓰기 로그(WAL)가 있는 <DNT>Pipeline Control gateway</DNT>, 그리고 <DNT>S3</DNT>, <DNT>SQS</DNT>, <DNT>Glue</DNT>, <DNT>Flink</DNT> 등 <DNT>Federated Logs</DNT>이(가) 프로비저닝하는 AWS 리소스.
+</td>
+</tr>
+
+<tr>
+<td>
+**Control plane** \[컨트롤 플레인] (뉴렐릭 플랫폼)
+</td>
+
+<td>
+<DNT>Federated Logs</DNT> 설정 및 파티션 가이드 흐름, 게이트웨이용 플릿 관리, 그리고 로그 쿼리를 위한 뉴렐릭 UI.
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Query engine</DNT>** (뉴렐릭 관리형)
+</td>
+
+<td>
+데이터와 동일한 AWS 리전에 배포되므로, 읽고 캐시하는 데이터가 해당 리전에 유지됩니다. 쿼리는 모든 뉴렐릭 리전에서 올 수 있지만, 이 엔진은 뉴렐릭 UI 또는 API에서 오는 모든 쿼리에 응답합니다. Glue 카탈로그와 S3 버킷을 직접 읽고 쿼리를 실행한 브라우저나 클라이언트에 암호화된 결과를 반환합니다.
+
+**Cache** \[캐시]: 엔진은 쿼리에 응답하기 위해 메타데이터와 다운로드한 Parquet 파일을 캐시합니다. 두 캐시 모두 데이터와 동일한 리전에 있습니다. 엔진은 24시간 후에 다운로드한 Parquet 파일을 삭제합니다.
+</td>
+</tr>
+</tbody>
+</table>
+
+## 데이터 흐름 [#data-flow]
+
+1. **로그 수집**: 로그 소스가 사용자 환경에서 실행 중인 <DNT>Pipeline Control gateway</DNT> (으)로 로그를 전달합니다.
+2. **Log processing** \[로그 처리]: 게이트웨이는 수신되는 로그를 처리합니다. 여기에는 JSON 파싱, 타임스탬프 정규화 및 속성 강화가 포함됩니다. 그런 다음 처리된 로그를 <DNT>Apache Parquet</DNT> 형식으로 변환하여 AWS S3 버킷에 기록합니다. 기본적으로 게이트웨이는 레코드를 쓰기 전에 메모리에 보관하므로, 프로세스 충돌 시 레코드가 손실될 수 있습니다. 이를 방지하려면 [WAL](/docs/logs/federated-logs/write-ahead-log)을 활성화하십시오. 그런 다음 게이트웨이는 수신되는 레코드를 각 파드의 로컬 디스크에 먼저 기록합니다. 크래시 발생 후 디스크에서 해당 레코드를 복구하여 S3로 전송합니다.
+3. **Metadata update** \[메타데이터 업데이트]: S3에 새 파일이 도착하면 EventBridge 규칙이 SQS 대기열로 공지를 전달합니다. 아파치 Flink용 Amazon Managed Service 작업이 해당 공지를 처리합니다. 이 작업은 AWS Glue에서 아파치 Iceberg 테이블 메타데이터를 업데이트하여 데이터를 쿼리할 수 있게 합니다. 이 작업은 일반적으로 게이트웨이가 파일을 쓴 후 몇 초 이내에 발생합니다. Flink 작업은 커밋이 성공한 후에만 대기열에서 각 공지를 제거하므로 실패한 커밋은 재시도됩니다. 계속 실패하는 공지는 데드 레터 대기열로 이동합니다. 게이트웨이는 각 로그가 도착할 때마다 기록하지 않습니다. 레코드를 먼저 그룹화하므로 해당 그룹이 기록된 후에만 로그를 쿼리할 수 있습니다. 그룹을 더 자주 쓰면 로그를 더 빨리 쿼리할 수 있지만 S3 쓰기 비용이 증가합니다. 로그를 쿼리할 수 있게 되는 시점과 S3 쓰기 비용 간의 균형을 맞추려면 일괄 처리 설정을 조정해 주십시오. [Tune performance \[성능 조정\]](/docs/logs/federated-logs/tune-performance#latency)을 참조해 주십시오.
+4. **Query execution** \[쿼리 실행]: 뉴렐릭에서 Federated 로그를 쿼리할 때, S3 버킷과 동일한 리전에 있는 쿼리 엔진이 데이터를 읽고 쿼리를 실행한 브라우저나 클라이언트에 암호화된 결과를 반환합니다.
+
+## 관련 기사 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federated 로그 설정 및 구성" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federated 로그 파이프라인을 설정하고, AWS 리소스를 프로비저닝하며, 데이터가 흐르고 있는지 확인하십시오.
+</DocTile>
+
+<DocTile title="Federated 로그 파티션 생성 및 관리" path="/docs/logs/federated-logs/manage-partitions">
+파티션을 생성, 조회, 편집 및 일시 중지하고, 라우팅 순서에 따라 로그가 저장되는 위치가 어떻게 결정되는지 알아봅니다.
+</DocTile>
+</DocTiles>
