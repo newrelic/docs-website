@@ -1,0 +1,109 @@
+---
+title: Manage Federated Logs setups
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: "View the status and health of your Federated Logs setups, pause or resume routing, and decommission a setup you no longer need."
+redirects: []
+freshnessValidatedDate: 2026-12-16
+---
+
+To view every setup in your account, check its status and health, and pause, resume, or decommission it, go to <DNT>**Logs > Federated Logs**</DNT>. Any user with access to this account can view and edit all setups, including drafts.
+
+Most setup statuses are self-explanatory. Here's what the following two mean:
+
+* <DNT>**Decommissioning**</DNT>: you've started decommissioning this setup. This is irreversible. Routing continues as before, but you can no longer query the setup's data or modify the setup. It becomes <DNT>**Decommissioned**</DNT> after you deploy the updated configuration to the Pipeline Control gateway.
+* <DNT>**Decommissioned**</DNT>: the setup's routing configuration has been fully removed. This is permanent.
+
+<Callout variant="tip">
+Decommissioned setups are filtered out of the <DNT>**Logs > Federated Logs**</DNT> list by default. To view them, use the <DNT>**Show decommissioned setups**</DNT> toggle.
+</Callout>
+
+To check a setup's health or the health of the Flink job, refer to [Monitor setup health](/docs/logs/federated-logs/monitor-setup-health).
+
+## Pause or resume a setup [#pause-resume]
+
+Pausing stops the gateway from routing new logs to this setup's storage destination. Previously stored logs remain queryable. Resuming restores routing without recreating the setup.
+
+<Callout variant="important">
+To keep a setup's logs from leaving your account when you pause or decommission it, first create a drop rule with its routing condition. Without a drop rule, the gateway checks those logs against your other setups. Logs that match none of them are sent to New Relic like any other log.
+</Callout>
+
+## Decommission a setup [#decommission]
+
+<Callout variant="important">
+Start decommissioning only after you're sure. Even if you cancel the guided flow that follows, the setup immediately moves to Decommissioning status — you can no longer query its data or modify it, and the status change is permanent. 
+</Callout>
+
+Unlike pausing, which you can resume, decommissioning is permanent. From the setup's action menu, click <DNT>**Decommission**</DNT>, then <DNT>**Start decommissioning**</DNT>. The guided flow that follows has three steps:
+
+1. <DNT>**Remove routing conditions**</DNT>: Prepares the configuration to remove this setup from your Pipeline Control gateway fleet.
+2. <DNT>**Deploy configuration**</DNT>: Deploys that configuration to your Pipeline Control gateway fleet and stops routing logs to this setup. The setup becomes <DNT>**Decommissioned**</DNT>. Your log data stays in S3, but you can no longer query it in New Relic. To keep your AWS resources provisioned, stop after this step.
+3. <DNT>**Decommission resources**</DNT>: If you want to remove the AWS resources, download the generated Terraform script and run it on the machine or CI/CD pipeline where Terraform is installed. This removes the IAM roles and policies, the New Relic AWS connections, the EventBridge rule, and this setup's Glue optimizers and jobs. It keeps your S3 bucket, Glue database, and Iceberg tables, so your data stays readable from your own AWS tools.
+
+   <Callout variant="important">
+   Make sure the decommissioning configuration is deployed to every gateway in the fleet before you run the Terraform script to remove the AWS resources.
+   </Callout>
+
+   ```bash
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+
+
+## Enable snapshot tagging [#snapshot-tagging]
+
+Each Federated Logs partition stores its data as log data files in S3. An Apache Iceberg table in the AWS Glue Data Catalog tracks these files. The catalog is a metadata repository that maps your partitions to their S3 files. Snapshot tagging creates a periodic recovery point for this catalog. A failed Terraform change or a bad maintenance run can corrupt the catalog. If that happens, you can roll back to a known-good state.
+
+**What a rollback means.** Restoring to a recovery point resets the catalog to its state at that point in time. Logs that arrived after the recovery point become inaccessible. Orphan-file cleanup permanently deletes them after about three days. Copy any data you want to keep before you restore. To restore to a recovery point, [contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket).
+
+Snapshot tagging is off by default and optional.
+
+### Enable and configure snapshot tagging [#enable-snapshot-tagging]
+
+In your `federated-logs.tf` file, set `snapshot_tagging_enabled = true`:
+
+```hcl
+snapshot_tagging_enabled = true   # applies to every table in the setup
+```
+
+Then apply:
+
+```bash
+terraform plan
+terraform apply
+```
+
+A recovery point is created at 01:00 UTC daily. The schedule isn't configurable.
+
+**`retain_days`** controls how long each recovery point is kept before it expires. To apply it to all partitions, set it in `default_table_setting`. To override it for one partition, set it on that partition:
+
+```hcl
+default_table_setting = {
+  optimizer_configuration = {
+    snapshot_tagging = { retain_days = 7 }   # optional; default 7, minimum 1
+  }
+}
+```
+
+A longer window gives you more options if you don't notice corruption right away. For example, if your setup was silently broken for three days, you need a recovery point from at least four days ago. A longer window also slightly increases S3 storage costs.
+
+Enabling snapshot tagging creates an AWS Glue job and a daily schedule trigger in your account. Standard AWS Glue charges apply. The job updates only catalog metadata and not the log data.
+
+<Callout variant="important">
+Currently, no alert fires if a tagging job fails. A failed run stays silent until you need a recovery. By then, the expected recovery point may not exist. Monitor the job's run history in CloudWatch under `/aws-glue/python-jobs/output` and `/aws-glue/python-jobs/error`. Filter by the tagging job name.
+</Callout>
+
+### Storage and compliance [#snapshot-storage]
+
+A recovery point holds references to the S3 files that made up the catalog at that moment. While the recovery point is active, those files can't be deleted from S3. Files outside your table's `retention_in_days` query window can therefore stay in your S3 bucket for up to `retain_days` more days. They aren't queryable, but they're still present.
+
+For most setups, this is a minor cost consideration. If your organization has strict data-deletion requirements, plan for it. The physical deletion of a file can lag behind the retention expiry by up to `retain_days`.
+
+## Delete a draft setup [#delete-draft]
+
+You can only delete a draft setup that hasn't provisioned any AWS resources or deployed a gateway configuration yet. If your draft already has a gateway configuration or provisioned resources, you can only pause or decommission it, same as an active setup.
