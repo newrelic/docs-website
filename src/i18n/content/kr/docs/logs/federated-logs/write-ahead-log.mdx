@@ -1,0 +1,349 @@
+---
+title: Federated 로그용 Write-Ahead Log
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Add a local disk buffer to your Pipeline Control gateway pods so that a process crash does not lose Federated Logs data before it reaches S3.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+기본적으로 <DNT>Pipeline Control gateway</DNT>은(는) S3에 쓰기 전에 수신되는 로그 레코드를 그룹으로 수집하는 동안 메모리에 보관합니다. 게이트웨이 프로세스가 충돌하면 해당 인메모리 버퍼의 모든 레코드가 손실됩니다. Write-Ahead Log(WAL)가 이 문제를 해결합니다. 수신된 레코드는 그룹화되어 S3로 전송되기 전에 각 파드의 로컬 디스크에 기록됩니다. 프로세스가 중단되면 게이트웨이는 재시작 시 디스크를 읽고 기록되지 않은 모든 레코드를 S3로 전송합니다.
+
+<Callout variant="important">
+**내구성 경계.** WAL 디스크는 파드별 임시 볼륨이므로 파드가 삭제될 때 함께 삭제됩니다. 프로세스 및 컨테이너 충돌로부터 보호합니다. 파드가 재시작되면 게이트웨이는 이를 복구하여 S3로 전송합니다. 파드 손실로부터는 보호하지 **않습니다**. 노드에 장애가 발생하거나 종료 드레이닝이 완료되기 전에 파드가 삭제되면 아직 S3에 도달하지 않은 레코드는 볼륨과 함께 손실됩니다. 정상 종료 시, 게이트웨이는 파드의 종료 유예 기간 내에 WAL을 S3로 플러시합니다. 드레이닝이 완료되기 전에 유예 기간이 만료되면 파드는 SIGKILL을 수신하고 드레이닝되지 않은 모든 레코드는 손실됩니다.
+</Callout>
+
+WAL은 기본적으로 비활성화되어 있으며 선택 사항입니다. Federated 로그는 이것 없이도 작동합니다. 파드별 Amazon Elastic Block Store(EBS) 볼륨의 추가 AWS 비용보다 프로세스 충돌 내구성이 더 중요하거나, S3 속도가 느려지는 기간 동안 레코드를 흡수할 로컬 버퍼가 필요한 경우에 활성화하십시오.
+
+## 호환성 및 요구 사항 [#requirements]
+
+### 지원
+
+* AWS의 Federated 로그, Amazon Elastic Kubernetes Service(EKS).
+* Flux 및 Flux 미사용(설정 전용) 설치 모드.
+
+### 지원되지 않음
+
+* 비 EKS 쿠버네티스 클러스터. WAL에는 EKS 전용인 AWS EBS 컨테이너 스토리지 인터페이스(CSI) 드라이버가 필요합니다.
+* 비 AWS cloud 제공업체.
+
+### 필요한 사항
+
+* 정상적으로 작동하는 Federated 로그 설정(게이트웨이 설치, Terraform 적용, 라우팅 배포 완료)
+* 연결된 AWS Identity and Access Management(IAM) OpenID Connect(OIDC) 공급자가 있는 EKS 클러스터
+* AWS CLI, `kubectl` 및 `eksctl` 설치됨
+
+## 스토리지 전제 조건 설정 [#storage-prereqs]
+
+WAL 디스크는 실제 EBS 볼륨입니다. WAL을 활성화하기 전에 클러스터에 다음 스토리지 인프라가 준비되어 있어야 합니다. 이는 클러스터당 일회성 설정입니다. 클러스터에 정상적으로 작동하는 EBS CSI 드라이버와 `gp3-pcg-wal` StorageClass가 이미 있는 경우, [Enable WAL \[WAL 활성화\]](#enable)로 건너뛰십시오.
+
+### 1. 클러스터의 OIDC 공급자 찾기 [#oidc]
+
+```bash
+aws eks describe-cluster \
+  --name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --query 'cluster.identity.oidc.issuer' \
+  --output text
+# Returns: https://oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID
+```
+
+클러스터에 IAM OIDC 공급자가 있는지 확인하십시오. 다음에서 아무것도 반환되지 않으면 하나를 생성하십시오:
+
+```bash
+aws iam list-open-id-connect-providers \
+  --query "OpenIDConnectProviderList[?contains(Arn,'YOUR_OIDC_ID')].Arn" \
+  --output text
+
+# If empty, create one:
+eksctl utils associate-iam-oidc-provider \
+  --cluster YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --approve
+```
+
+### 2. EBS CSI 드라이버용 IAM 역할 생성 [#irsa]
+
+EBS CSI 드라이버의 서비스 계정이 역할을 맡을 수 있도록 하는 신뢰 정책 파일(`ebs-csi-trust.json`)을 생성하십시오. 모든 플레이스홀더를 사용자의 값으로 교체하십시오.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::YOUR_AWS_ACCOUNT_ID:oidc-provider/oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:sub": "system:serviceaccount:kube-system:ebs-csi-controller-sa",
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:aud": "sts.amazonaws.com"
+        }
+      }
+    }
+  ]
+}
+```
+
+역할을 생성하고 AWS 관리형 EBS CSI 정책을 연결하십시오:
+
+```bash
+aws iam create-role \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --assume-role-policy-document file://ebs-csi-trust.json
+
+aws iam attach-role-policy \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+```
+
+### 3. EBS CSI 드라이버 설치 [#install-driver]
+
+```bash
+aws eks create-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --service-account-role-arn arn:aws:iam::YOUR_AWS_ACCOUNT_ID:role/YOUR_EBS_CSI_ROLE_NAME
+
+aws eks wait addon-active \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver
+```
+
+### 4. `gp3-pcg-wal` StorageClass 생성 [#storageclass]
+
+게이트웨이는 `gp3-pcg-wal`이라는 이름의 StorageClass에서 각 파드의 WAL 볼륨을 프로비저닝합니다. 생성하십시오:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-pcg-wal
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
+EOF
+```
+
+### 5. 전제 조건 검증 [#validate-prereqs]
+
+```bash
+# EBS CSI add-on is ACTIVE and using your IAM role
+aws eks describe-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --query 'addon.{status:status,role:serviceAccountRoleArn}'
+
+# Driver pods are Running
+kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+
+# Service account is annotated with the IAM role
+kubectl -n kube-system get sa ebs-csi-controller-sa \
+  -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
+
+# StorageClass exists
+kubectl get sc gp3-pcg-wal
+```
+
+<Callout variant="tip">
+EBS CSI 컨트롤러 로그에 `Retrieving IMDS metadata failed … context deadline exceeded`이(가) 기록되는 경우 이는 무해합니다. 자격 증명은 IAM 역할에서 가져오고 볼륨 토폴로지는 Kubernetes 노드 레이블에서 가져오므로 프로비저닝이 계속 작동합니다.
+
+`gp3-pcg-wal` StorageClass가 실제로 볼륨을 프로비저닝할 수 있는지 확인하려면, 이에 대해 일회성 PersistentVolumeClaim(PVC)을 바인딩하십시오. StorageClass가 `WaitForFirstConsumer`을(를) 사용하기 때문에 볼륨은 해당 볼륨을 사용하는 파드가 예약된 후에만 바인딩되며, 그때까지 PVC는 `Pending`에 유지됩니다.
+</Callout>
+
+## 설치 모드 [#flux-vs-fluxless]
+
+<DNT>Agent Control</DNT>을(를) 설치한 방법에 따라 WAL을 활성화할 때 Helm 업그레이드가 필요한지 여부가 결정됩니다:
+
+|                               | 간소화된 설정                                                  | Helm 차트                                                |
+| ----------------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
+| **Flux 사용** (에이전트 제어 CD 활성화됨) | ✅ 익스포터 설정 및 EBS 볼륨을 모두 처리합니다. 한 가지 변경 사항, Helm 업그레이드 불필요 | ❌ 필요하지 않습니다.                                           |
+| **Flux 미사용** (설정 전용 모드)       | ✅ 익스포터 설정만 처리합니다.                                        | ✅ 필수 항목입니다. EBS 볼륨을 프로비저닝하려면 `helm upgrade`도 실행해야 합니다. |
+
+[Set up storage prerequisites \[스토리지 전제 조건 설정\]](#storage-prereqs)의 스토리지 전제 조건은 두 모드 모두에 필요합니다.
+
+## WAL 활성화 [#enable]
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="enable-flux">With Flux \[Flux 사용]</TabsBarItem> <TabsBarItem id="enable-fluxless">Without Flux \[Flux 미사용]</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="enable-flux">
+### 1단계: 단순화된 설정 업데이트 [#enable-flux-config]
+
+<DNT>Fleet Control</DNT>에서 게이트웨이 에이전트의 간소화된 설정을 열고 `version` 및 `autoscaling`과(와) 동일한 수준에 최상위 `fedLogsWal` 블록을 추가하십시오. 두 블록 중 어느 곳에도 중첩되지 않아야 합니다:
+
+```yaml
+version: "YOUR_GATEWAY_VERSION"
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 60
+fedLogsWal:
+  enabled: true
+  dir: /var/wal
+  fsync_interval: 5s
+  disk_high_watermark: 0.9
+  drain_no_progress_timeout: 30s
+  size: 10Gi
+```
+
+저장하고 **Deploy** \[배포]하십시오. 에이전트 제어가 설정을 적용하고 EBS 볼륨을 자동으로 프로비저닝합니다. Helm 업그레이드가 필요하지 않습니다.
+</TabsPageItem>
+
+<TabsPageItem id="enable-fluxless">
+### 1단계: 단순화된 설정 업데이트 [#enable-fluxless-config]
+
+<DNT>Fleet Control</DNT>에서 게이트웨이 에이전트의 간소화된 설정을 열고 위와 동일한 `fedLogsWal` 블록을 추가하십시오. 저장하고 **Deploy** \[배포]하십시오.
+
+이렇게 하면 익스포터가 `/var/wal`을(를) 사용하도록 설정되지만 디스크는 아직 마운트되지 않습니다. 2단계가 완료될 때까지 게이트웨이는 누락된 볼륨을 감지하고 인메모리 버퍼로 폴백하여 레코드가 디스크에 영구적으로 저장되지 않는다는 경고를 로깅합니다. 볼륨이 마운트될 때까지는 WAL 내구성이 확보되지 않을 뿐입니다.
+
+### 2단계: Helm으로 EBS 볼륨 프로비저닝 [#enable-fluxless-helm]
+
+게이트웨이 Helm 값에 `fedLogsWal`을(를) 추가하고 릴리스를 업그레이드하십시오:
+
+```yaml
+# pipeline-control-gateway-values.yaml
+fedLogsWal:
+  enabled: true
+  size: 10Gi
+```
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --values pipeline-control-gateway-values.yaml \
+  --set fedLogsWal.enabled=true --set fedLogsWal.size=10Gi \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+
+이렇게 하면 파드당 임시 EBS 볼륨, `/var/wal` 마운트 및 `fsGroup` 보안 컨텍스트(게이트웨이 프로세스가 볼륨에 쓸 수 있도록 볼륨의 그룹 소유권을 설정함)가 배포에 추가됩니다.
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### 구성 필드 참조 [#config-fields]
+
+\| 필드 | 적용 대상 | 제어 대상 | 기본값 | | --- | --- | --- | | `enabled` | 익스포터(+ Flux의 Helm 차트) | WAL 켜기 또는 끄기 | `false` | | `dir` | 익스포터 | 컨테이너 내부의 WAL 디렉터리입니다. 차트 마운트 경로와 일치해야 합니다. | `/var/wal` | | `fsync_interval` | 익스포터 | WAL이 디스크에 동기화되는 빈도입니다. | `5s` | | `disk_high_watermark` | 익스포터 | WAL 디스크가 완전히 차면 수신되는 레코드가 갈 곳이 없어 손실됩니다. 이 설정은 이를 방지합니다. 디스크 용량이 이 비율(소수로 표시되며 `0.9`은 90%를 의미함)에 도달하면 게이트웨이는 레코드를 수락하는 대신 로그 전달자에게 `HTTP 503` / `gRPC UNAVAILABLE`를 반환합니다. 전달자는 해당 레코드를 자체 버퍼에 보관하고 다시 시도합니다. 게이트웨이는 여유 공간을 사용하여 기존 레코드를 S3로 보냅니다. 값이 높을수록 버퍼 용량은 늘어나지만 디스크 용량이 초과되기 전의 안전 여유는 줄어듭니다. | `0.85` | | `drain_no_progress_timeout` | 익스포터 | 파드가 종료될 때 게이트웨이는 중지하기 전에 남은 모든 WAL 레코드를 S3로 보내려고 시도합니다. S3에 연결할 수 없으면 이 작업이 중단됩니다. 파드는 전체 Kubernetes 종료 유예 기간이 끝날 때까지 대기한 후 강제 종료되며, WAL 볼륨은 파드와 함께 삭제됩니다. 대기한 시간과 관계없이 레코드는 손실됩니다. 이 설정은 진행되지 않을 때 게이트웨이가 대기하는 시간을 제한하므로, 종료가 중단될 경우 전체 유예 기간 동안 파드를 유지하는 대신 파드를 빠르게 해제합니다. `30s`와 같은 양수 값을 설정하십시오. 기본값인 `0` (무기한 대기)은 영구 볼륨용으로 설계되었습니다. 파드가 다시 시작되면 볼륨이 유지되고 드레이닝이 재개됩니다. WAL은 파드와 함께 삭제되는 임시 EBS 볼륨을 사용하므로 여기서는 `0`이(가) 아무런 이점을 제공하지 않습니다. | `0` (무기한 대기) | | `size` | Helm 차트 | 각 파드의 WAL EBS 볼륨 크기 | `10Gi` |
+
+### WAL 실행 확인 [#validate-enable]
+
+```bash
+# Pods are Running
+kubectl get pods -n YOUR_NAMESPACE -l app.kubernetes.io/name=pipeline-control-gateway
+
+# Each pod has a bound WAL volume
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data
+
+# The /var/wal mount is present
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="wal-data")]}{"\n"}'
+
+# WAL is active in the logs
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "WAL ingest path ACTIVE|Everything is ready"
+```
+
+예상 결과: 파드 `Running`, `gp3-pcg-wal`에 `Bound` 상태인 파드당 `<pod>-wal-data` PVC, `/var/wal` 마운트, 그리고 `Everything is ready`이(가) 뒤따르는 로그 줄 `✓ WAL ingest path ACTIVE architecture=disk-wal-drain-s3`.
+
+유효성 검사에 실패하거나 WAL이 활성화되어 있지만 로그가 지연되거나 거부되는 경우 [Write-ahead 로그 문제](/docs/logs/federated-logs/troubleshooting#wal-issues)를 참조하십시오.
+
+WAL 상태를 모니터링하려면 [설정 상태 모니터링](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)을 참조하십시오.
+
+## WAL 비활성화 [#disable]
+
+<Callout variant="important">
+Flux가 없는 설치의 경우 Helm 업그레이드를 실행하기 **전에** 구성을 비활성화하십시오. 구성 항목에 여전히 `enabled: true`이(가) 있는 상태에서 EBS 볼륨을 제거하면 게이트웨이가 경고를 로그에 기록하고 인메모리 버퍼로 대체합니다.
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="disable-flux">Flux 사용</TabsBarItem> <TabsBarItem id="disable-fluxless">Flux 미사용</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="disable-flux">
+### 1단계: 단순화된 설정 업데이트 [#disable-flux-config]
+
+단순화된 구성에서 `fedLogsWal.enabled: false`을(를) 설정(또는 블록을 완전히 제거)하고 배포하십시오:
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+`enabled: false`인 경우 게이트웨이는 인메모리 버퍼에서 실행되며 `/var/wal`을(를) 사용하지 않습니다. 다른 모든 `fedLogsWal` 필드(`dir`, `fsync_interval`, `disk_high_watermark`, `drain_no_progress_timeout` 및 `size`)는 무시됩니다. 에이전트 컨트롤도 차트 값을 통해 EBS 볼륨을 제거합니다. Helm 업그레이드가 필요하지 않습니다.
+</TabsPageItem>
+
+<TabsPageItem id="disable-fluxless">
+### 1단계: 단순화된 설정 업데이트 [#disable-fluxless-config]
+
+단순화된 구성에서 `fedLogsWal.enabled: false`을(를) 설정하고 배포하십시오:
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+### 2단계: Helm으로 EBS 볼륨 제거 [#disable-fluxless-helm]
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --set fedLogsWal.enabled=false \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### WAL 비활성화 확인 [#validate-disable]
+
+```bash
+# No wal-data volume mount
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[*].name}{"\n"}'
+
+# No WAL PVCs
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data || echo "no WAL PVCs"
+
+# Gateway is running on the direct-to-S3 path
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "S3 event-driven architecture ACTIVE|Everything is ready"
+```
+
+예상 결과: 볼륨 목록에 `wal-data` 항목이 없고, WAL PVC가 없으며, 로그 줄 `✓ S3 event-driven architecture ACTIVE`이(가) 있습니다. 로그는 인메모리 버퍼를 통해 계속해서 S3에 도달합니다.
+
+## 관련 기사 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federated 로그 설정 및 구성" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federated 로그 파이프라인을 설정하고, AWS 리소스를 프로비저닝하며, 데이터가 흐르고 있는지 확인하십시오.
+</DocTile>
+
+<DocTile title="Federated Logs 설정 관리" path="/docs/logs/federated-logs/manage-setups">
+Federated 로그 설정을 일시 중지, 삭제하고 상태를 모니터하십시오.
+</DocTile>
+</DocTiles>
