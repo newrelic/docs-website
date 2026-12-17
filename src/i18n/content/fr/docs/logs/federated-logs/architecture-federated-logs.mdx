@@ -1,0 +1,224 @@
+---
+title: Architecture de Federated Logs
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'Understand the AWS resources, architectural layers, and data flow behind Federated Logs.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+<DNT>Federated Logs</DNT> stocke vos données de log dans des ressources AWS provisionnées au sein de votre propre compte. Un moteur de requête géré par New Relic dans la même région lit les données de votre bucket pour répondre aux requêtes, et les y met temporairement en cache. Cette page décrit les ressources que <DNT>Federated Logs</DNT> provisionne, les couches auxquelles elles appartiennent, et comment un log circule depuis votre environnement jusqu&apos;à un résultat de requête.
+
+<img title="Federated Logs architecture diagram" alt="Architecture diagram showing log flow from your environment through Pipeline Control gateway to S3, and query flow from the New Relic query engine" src="/images/federated-logs-architecture-diagram.webp" />
+
+<figcaption>
+Les données de log circulent de votre environnement à travers le gateway Contrôle de pipeline vers vos ressources AWS. Le moteur de requête de New Relic le lit sur place pour répondre aux requêtes.
+</figcaption>
+
+## Ressources provisionnées par Federated Logs [#resources]
+
+Lorsque vous [configurez <DNT>Federated Logs</DNT>](/docs/logs/federated-logs/set-up-and-configure-federated-logs), le flux guidé génère deux fichiers <DNT>Terraform</DNT> personnalisés pour votre environnement. Leur exécution provisionne des ressources dans votre compte AWS. Les deux fichiers diffèrent par leur portée et par ce qu&apos;ils provisionnent.
+
+* `data-processing.tf` s&apos;exécute une fois par flotte de gateways, dans le compte où votre gateway s&apos;exécute. Il provisionne la file d&apos;attente <DNT>SQS</DNT> et la file d&apos;attente de lettres mortes, l&apos;application <DNT>Flink</DNT>, et les rôles <DNT>IAM</DNT> du gateway.
+* `federated-logs.tf` s&apos;exécute une fois par configuration, dans le compte où vos données sont stockées. Il provisionne les buckets <DNT>S3</DNT>, la base de données et les tables <DNT>Glue</DNT>, la règle <DNT>EventBridge</DNT>, et les rôles qui écrivent et lisent vos données.
+
+Les deux fichiers peuvent s&apos;exécuter dans le même compte AWS ou dans des comptes différents. S&apos;ils s&apos;exécutent dans des comptes différents, référez-vous à [Provisionner des ressources](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources) pour les paramètres dont vous avez besoin.
+
+Le tableau suivant répertorie chaque ressource :
+
+<table>
+<thead>
+<tr>
+<th>
+Ressource
+</th>
+
+<th>
+But
+</th>
+
+<th>
+Autorisation
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> bucket de données**
+</td>
+
+<td>
+Stocke vos données de log sous forme de fichiers Parquet et les métadonnées de la table Iceberg. Il s&apos;agit de votre stockage principal pour Federated log, et c&apos;est là que la tâche de rétention quotidienne supprime les logs expirés.
+</td>
+
+<td>
+<DNT>Gateway</DNT>: écrire des fichiers de données<br /><DNT>Flink</DNT>: écrire les métadonnées de la table<br /><DNT>Glue</DNT> optimiseurs : réécrire et supprimer des fichiers<br /><DNT>Query engine</DNT>: lire
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> bucket d&apos;artefacts**
+</td>
+
+<td>
+Contient les enregistrements que le gateway utilise pour maintenir la cohérence des types de colonnes entre les pods du gateway, et les script pour les tâches de maintenance <DNT>Glue</DNT>. Nommé `newrelic-fed-logs-<setup>-artifacts`.
+</td>
+
+<td>
+<DNT>Gateway</DNT>: lecture/écriture<br /><DNT>Glue</DNT>: lecture
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon EventBridge</DNT> règle**
+</td>
+
+<td>
+Transmet les nouveaux événements de fichiers de données de votre bucket <DNT>S3</DNT> à la file d&apos;attente <DNT>SQS</DNT>.
+</td>
+
+<td>
+<DNT>S3</DNT>: envoyer des événements<br /><DNT>SQS</DNT>: recevoir
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon SQS</DNT> file d&apos;attente**
+</td>
+
+<td>
+Reçoit des notifications lorsque de nouveaux fichiers de log sont écrits dans <DNT>S3</DNT>, afin que le système puisse mettre à jour les métadonnées rapidement sans scanner continuellement le bucket. Comprend une file d&apos;attente de lettres mortes pour toute notification que <DNT>Flink</DNT> n&apos;a pas pu traiter après des tentatives répétées.
+</td>
+
+<td>
+<DNT>EventBridge</DNT>: envoyer<br /><DNT>Flink</DNT>: recevoir/supprimer
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>AWS Glue Data Catalog</DNT>**
+</td>
+
+<td>
+Stocke les définitions de table <DNT>Apache Iceberg</DNT>. Chaque partition de log fédérée que vous créez correspond à une table Iceberg dans le catalogue.
+</td>
+
+<td>
+<DNT>Flink</DNT>: lecture/écriture<br /><DNT>Query engine</DNT>: lecture
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon Managed Service for Apache Flink</DNT>**
+</td>
+
+<td>
+Exécute un job de streaming qui traite les notifications de fichiers de <DNT>SQS</DNT>, et met à jour les métadonnées de la table Iceberg, rendant les nouvelles données de log interrogeables.
+</td>
+
+<td>
+<DNT>SQS</DNT>: recevoir/supprimer<br /><DNT>Glue</DNT>: lire/écrire<br /><DNT>S3</DNT>: lire les fichiers de données, écrire les métadonnées de la table
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>IAM</DNT> rôles et stratégies**
+</td>
+
+<td>
+Accordez à <DNT>Query engine</DNT> de New Relic un accès en lecture à votre bucket <DNT>S3</DNT> et à <DNT>Glue Data Catalog</DNT> pour exécuter des requêtes.
+</td>
+
+<td>
+Configuré lors de l&apos;installation de <DNT>Terraform</DNT>
+</td>
+</tr>
+</tbody>
+</table>
+
+<Callout variant="tip">
+Ces ressources s’exécutent dans votre compte AWS, la tarification AWS standard s’applique donc. Les principaux coûts récurrents sont le stockage <DNT>S3</DNT>, l’application <DNT>Amazon Managed Service for Apache Flink</DNT> toujours active, et les tâches de maintenance <DNT>AWS Glue</DNT>. Les tâches Glue incluent le compactage, la rétention des snapshots, la suppression des fichiers orphelins, et la tâche quotidienne qui supprime les logs expirés. Consultez la [documentation sur la tarification AWS](https://aws.amazon.com/pricing/) pour estimer les coûts en fonction de votre volume de log attendu.
+</Callout>
+
+## Couches [#layers]
+
+<DNT>Federated Logs</DNT> comprend trois couches :
+
+<table>
+<thead>
+<tr>
+<th style={{ width: "200px" }}>
+Couche
+</th>
+
+<th>
+Ce qu’il inclut
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**Plan de données** (votre environnement)
+</td>
+
+<td>
+Les applications générant des logs, les redirecteurs de logs ou les agents APM, le <DNT>Pipeline Control gateway</DNT> avec son log de pré-écriture (WAL) optionnel, et les ressources AWS que <DNT>Federated Logs</DNT> provisionne, telles que <DNT>S3</DNT>, <DNT>SQS</DNT>, <DNT>Glue</DNT>, et <DNT>Flink</DNT>.
+</td>
+</tr>
+
+<tr>
+<td>
+**Control plane** (plateforme New Relic)
+</td>
+
+<td>
+Les flux guidés de configuration et de partition <DNT>Federated Logs</DNT>, la gestion de flotte pour le gateway, et l’UI de New Relic pour interroger les logs.
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Query engine</DNT>** (géré par New Relic)
+</td>
+
+<td>
+Déployé dans la même région AWS que vos données, afin que les données qu’il lit et met en cache restent dans cette région. Une requête peut provenir de n’importe quelle région New Relic, mais ce moteur répond à chaque requête provenant de l’UI de New Relic ou de l’API. Il lit directement le catalogue Glue et le bucket S3 et retourne les résultats chiffrés au navigateur ou au client qui a exécuté la requête.
+
+**Cache**: le moteur met en cache les métadonnées et les fichiers Parquet qu’il télécharge pour répondre aux requêtes. Les deux caches se trouvent dans la même région que vos données. Le moteur purge les fichiers Parquet téléchargés après 24 heures.
+</td>
+</tr>
+</tbody>
+</table>
+
+## Flux de données [#data-flow]
+
+1. **Collecte de log**: vos sources de log transfèrent les logs vers le <DNT>Pipeline Control gateway</DNT> qui s&apos;exécute dans votre environnement.
+2. **Traitement des logs**: le gateway traite les logs entrants. Cela inclut l&apos;analyse JSON, la normalisation de l&apos;horodatage, et l&apos;enrichissement d&apos;attribut. Il convertit ensuite les logs traités au format <DNT>Apache Parquet</DNT>, et les écrit dans votre bucket AWS S3. Par défaut, le gateway conserve les enregistrements en mémoire avant de les écrire, et un plantage du processus peut donc les perdre. Pour éviter cela, activez [WAL](/docs/logs/federated-logs/write-ahead-log). Le gateway écrit ensuite les enregistrements entrants d&apos;abord sur un disque local de chaque pod. Après un plantage, il récupère ces enregistrements depuis le disque, et les envoie vers S3.
+3. **Mise à jour des métadonnées**: quand de nouveaux fichiers arrivent dans S3, une règle EventBridge transmet une notification à une file d&apos;attente SQS. Une tâche Amazon Managed Service for Apache Flink traite cette notification. La tâche met à jour les métadonnées de la table Apache Iceberg dans AWS Glue, ce qui rend les données interrogeables. Cela se produit généralement dans les secondes suivant l&apos;écriture du fichier par le gateway. Le job Flink supprime chaque notification de la file d’attente uniquement après la réussite du commit, de sorte que les commits échoués sont réessayés. Toute notification qui continue d&apos;échouer est déplacée vers une file d&apos;attente de lettres mortes. Le gateway n&apos;écrit pas chaque log à son arrivée. Elle regroupe d&apos;abord les enregistrements, de sorte que les logs ne deviennent interrogeables qu&apos;après l&apos;écriture de leur groupe. Écrire les groupes plus fréquemment rend les logs interrogeables plus tôt, mais augmente les coûts d&apos;écriture dans S3. Pour trouver un équilibre entre le délai dans lequel les logs deviennent interrogeables et le coût d&apos;écriture dans S3, ajustez vos paramètres de mise en lots. Consultez la section [Optimiser les performances](/docs/logs/federated-logs/tune-performance#latency).
+4. **Exécution de la requête**: lorsque vous effectuez une requête sur les logs fédérés depuis New Relic, le moteur de requête dans la même région que votre bucket S3 lit les données et renvoie des résultats chiffrés au navigateur ou au client qui a exécuté la requête.
+
+## Articles connexes [#related-articles]
+
+<DocTiles>
+<DocTile title="Mettre en place et configurer les logs fédérés" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Mettez en place votre pipeline de log fédérés, provisionnez des ressources AWS, et vérifiez que les données circulent.
+</DocTile>
+
+<DocTile title="Créer et gérer des partitions Federated Logs" path="/docs/logs/federated-logs/manage-partitions">
+Créez, consultez, modifiez, et mettez en pause des partitions, et comprenez comment l&apos;ordre de routage détermine où vos logs sont acheminés.
+</DocTile>
+</DocTiles>

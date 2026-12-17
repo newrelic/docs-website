@@ -1,0 +1,349 @@
+---
+title: Federatedログの先行書き込みログ
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Add a local disk buffer to your Pipeline Control gateway pods so that a process crash does not lose Federated Logs data before it reaches S3.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+デフォルトでは、<DNT>Pipeline Control gateway</DNT>は受信したログレコードをメモリに保持し、グループにまとめてからS3に書き込みます。ゲートウェイプロセスがクラッシュした場合、そのインメモリバッファ内のレコードはすべて失われます。Write-Ahead ログ（WAL）はこれに対処します：受信したレコードは、グループ化されてS3に送信される前に、各ポッドのローカルディスクに書き込まれます。プロセスがクラッシュした場合、ゲートウェイは再起動時にディスクを読み取り、書き込まれていないレコードをS3に送信します。
+
+<Callout variant="important">
+<strong>耐久性の境界。</strong>WALディスクはポッドごとのエフェメラルボリュームです — ポッドが削除されると削除されます。プロセスとコンテナのクラッシュから保護します。ポッドが再起動すると、ゲートウェイはそれらを復元し、S3に送信します。ポッドの消失からは保護され**ません**：シャットダウンのドレインが完了する前にノードで障害が発生するか、ポッドが削除された場合、まだS3に到達していないレコードはボリュームとともに失われます。正常なシャットダウン時には、ゲートウェイはポッドの終了猶予期間内にWALをS3にフラッシュします。ドレインが完了する前に猶予期間が満了した場合、ポッドはSIGKILLを受け取り、ドレインされていないレコードは失われます。
+</Callout>
+
+WALはデフォルトでは無効になっており、オプションです。Federatedログはそれなしでも機能します。ポッドごとのAmazon Elastic Block Store（EBS）ボリュームによる追加のAWSコストよりも、プロセスクラッシュ時の耐久性が重要な場合、またはS3の速度低下時にレコードを吸収するためのローカルバッファが必要な場合に有効にしてください。
+
+## 互換性と要件 [#requirements]
+
+### サポート対象
+
+* AWS、Amazon Elastic Kubernetes Service（EKS）上のFederatedログ。
+* FluxおよびFluxなし（設定のみ）のインストレーションモード。
+
+### サポートされていない
+
+* EKS以外のKubernetesクラスタ。WALには、EKSに固有のAWS EBS Container Storage Interface（CSI）ドライバーが必要です。
+* AWS以外のcloudプロバイダー。
+
+### 必要なこと
+
+* 稼働中のFederatedログのセットアップ（ゲートウェイがインストール済み、Terraformが適用済み、ルーティングがデプロイ済み）
+* 関連付けられたAWS Identity and Access Management（IAM）OpenID Connect（OIDC）プロバイダを持つEKSクラスタ
+* AWS CLI、`kubectl`、および`eksctl`がインストールされていること
+
+## ストレージの前提条件の設定 [#storage-prereqs]
+
+WALディスクは実際のEBSボリュームです。WALを有効にする前に、クラスタには以下のストレージインフラストラクチャが用意されている必要があります。これはクラスタごとに1回限りのセットアップです。クラスタに正常に機能するEBS CSIドライバーと`gp3-pcg-wal` StorageClassがすでにある場合は、[「WALの有効化」](#enable)に進んでください。
+
+### 1. クラスタのOIDCプロバイダを確認します [#oidc]
+
+```bash
+aws eks describe-cluster \
+  --name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --query 'cluster.identity.oidc.issuer' \
+  --output text
+# Returns: https://oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID
+```
+
+クラスタにIAM OIDCプロバイダが存在することを確認します。以下が何も返さない場合は、作成します：
+
+```bash
+aws iam list-open-id-connect-providers \
+  --query "OpenIDConnectProviderList[?contains(Arn,'YOUR_OIDC_ID')].Arn" \
+  --output text
+
+# If empty, create one:
+eksctl utils associate-iam-oidc-provider \
+  --cluster YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --approve
+```
+
+### 2. EBS CSIドライバー用のIAMロールを作成します [#irsa]
+
+EBS CSIドライバーのサービスアカウントがロールを引き受けることを許可する信頼ポリシーファイル（`ebs-csi-trust.json`）を作成します。すべてのプレースホルダーを自身の値に置き換えてください。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::YOUR_AWS_ACCOUNT_ID:oidc-provider/oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:sub": "system:serviceaccount:kube-system:ebs-csi-controller-sa",
+          "oidc.eks.YOUR_REGION.amazonaws.com/id/YOUR_OIDC_ID:aud": "sts.amazonaws.com"
+        }
+      }
+    }
+  ]
+}
+```
+
+ロールを作成し、AWSマネージドEBS CSIポリシーをアタッチします：
+
+```bash
+aws iam create-role \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --assume-role-policy-document file://ebs-csi-trust.json
+
+aws iam attach-role-policy \
+  --role-name YOUR_EBS_CSI_ROLE_NAME \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+```
+
+### 3. EBS CSIドライバーをインストールします [#install-driver]
+
+```bash
+aws eks create-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --service-account-role-arn arn:aws:iam::YOUR_AWS_ACCOUNT_ID:role/YOUR_EBS_CSI_ROLE_NAME
+
+aws eks wait addon-active \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver
+```
+
+### 4. `gp3-pcg-wal` StorageClassを作成します。 [#storageclass]
+
+ゲートウェイは、`gp3-pcg-wal`という名前のStorageClassから各ポッドのWALボリュームをプロビジョニングします。これを作成します：
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-pcg-wal
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
+EOF
+```
+
+### 5. 前提条件を検証します [#validate-prereqs]
+
+```bash
+# EBS CSI add-on is ACTIVE and using your IAM role
+aws eks describe-addon \
+  --cluster-name YOUR_CLUSTER_NAME \
+  --region YOUR_REGION \
+  --addon-name aws-ebs-csi-driver \
+  --query 'addon.{status:status,role:serviceAccountRoleArn}'
+
+# Driver pods are Running
+kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+
+# Service account is annotated with the IAM role
+kubectl -n kube-system get sa ebs-csi-controller-sa \
+  -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
+
+# StorageClass exists
+kubectl get sc gp3-pcg-wal
+```
+
+<Callout variant="tip">
+EBS CSIコントローラが`Retrieving IMDS metadata failed … context deadline exceeded`をログに記録した場合、これは無害です。認証情報はIAMロールから取得され、ボリュームトポロジはKubernetesノードラベルから取得されるため、プロビジョニングは引き続き機能します。
+
+`gp3-pcg-wal` StorageClassが実際にボリュームをプロビジョニングできることを検証するには、使い捨てのPersistentVolumeClaim（PVC）をそれにバインドします。StorageClassは`WaitForFirstConsumer`を使用するため、ボリュームはそれを使用するポッドがスケジュールされた後にのみバインドされます。それまでPVCは`Pending`のままになります。
+</Callout>
+
+## インストレーションモード [#flux-vs-fluxless]
+
+<DNT>Agent Control</DNT>のインストール方法によって、WALの有効化にHelmアップグレードが必要かどうかが決まります：
+
+|                                 | 簡易設定                                                        | Helmチャート                                                  |
+| ------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------- |
+| **Fluxを使用**（Agent Control CD有効） | ✅エクスポーターの設定とEBSボリュームの両方を処理します。変更は1つのみで、Helmのアップグレードは必要ありません | ❌不要                                                       |
+| **Fluxなし**（設定のみのモード）            | ✅エクスポーターの設定のみを処理します                                         | ✅ 必須。また、EBSボリュームをプロビジョニングするには、`helm upgrade`を実行する必要があります。 |
+
+[「ストレージの前提条件の設定」](#storage-prereqs)のストレージの前提条件は、両方のモードで必要です。
+
+## WALの有効化 [#enable]
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="enable-flux">Fluxを使用</TabsBarItem> <TabsBarItem id="enable-fluxless">Fluxを使用しない</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="enable-flux">
+### ステップ1：簡略化された設定を更新してください [#enable-flux-config]
+
+<DNT>Fleet Control</DNT>で、ゲートウェイエージェントの簡易設定を開き、`version`および`autoscaling`と同じレベルに（どちらの内部にもネストさせずに）トップレベルの`fedLogsWal`ブロックを追加します：
+
+```yaml
+version: "YOUR_GATEWAY_VERSION"
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 60
+fedLogsWal:
+  enabled: true
+  dir: /var/wal
+  fsync_interval: 5s
+  disk_high_watermark: 0.9
+  drain_no_progress_timeout: 30s
+  size: 10Gi
+```
+
+保存して**Deploy** \[デプロイ]します。Agent Controlは設定を適用し、EBSボリュームを自動的にプロビジョニングします。Helmのアップグレードは必要ありません。
+</TabsPageItem>
+
+<TabsPageItem id="enable-fluxless">
+### ステップ1：簡略化された設定を更新してください [#enable-fluxless-config]
+
+<DNT>Fleet Control</DNT>で、ゲートウェイエージェントの簡易設定を開き、上記と同じ`fedLogsWal`ブロックを追加します。Save \[保存]して**Deploy** \[デプロイ]します。
+
+これにより、エクスポーターが`/var/wal`を使用するように設定されますが、ディスクはまだマウントされていません。ステップ2が完了するまで、ゲートウェイは見つからないボリュームを検出し、インメモリバッファにフォールバックして、レコードがディスクに永続化されていないという警告をログに記録します。ボリュームがマウントされるまでは、WALの耐久性が得られないだけです。
+
+### ステップ2：Helmを使用したEBSボリュームのプロビジョニング [#enable-fluxless-helm]
+
+ゲートウェイのHelm valuesに`fedLogsWal`を追加して、リリースをアップグレードします：
+
+```yaml
+# pipeline-control-gateway-values.yaml
+fedLogsWal:
+  enabled: true
+  size: 10Gi
+```
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --values pipeline-control-gateway-values.yaml \
+  --set fedLogsWal.enabled=true --set fedLogsWal.size=10Gi \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+
+これにより、ポッドごとのエフェメラルEBSボリューム、`/var/wal`マウント、および`fsGroup`セキュリティコンテキスト（ゲートウェイプロセスが書き込めるようにボリュームのグループ所有権を設定します）がデプロイメントに追加されます。
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### 設定フィールドのリファレンス [#config-fields]
+
+\| フィールド | 適用対象 | 制御内容 | デフォルト | | --- | --- | --- | | `enabled` | エクスポーター（+FluxのHelmチャート） | WALのオン/オフの切り替え | `false` | | `dir` | エクスポーター | コンテナ内のWALディレクトリ。チャートのマウントパスと一致する必要があります。| `/var/wal` | | `fsync_interval` | エクスポーター | WALがディスクに同期される頻度 | `5s` | | `disk_high_watermark` | エクスポーター | WALディスクが完全にいっぱいになると、受信したレコードの行き場がなくなり、失われます。この設定はそれを防ぎます。ディスクがこの割合（小数で表され、`0.9`は90％を意味します）に達すると、ゲートウェイはレコードを受け入れる代わりに、ログフォワーダーに`HTTP 503`/`gRPC UNAVAILABLE`を返します。フォワーダーはそれらのレコードを自身のバッファに保持し、再試行します。ゲートウェイはヘッドルームを使用して、既存のレコードをS3に送信します。値を大きくするとバッファ容量は増えますが、ディスクがオーバーフローするまでの安全マージンは小さくなります。| `0.85` | | `drain_no_progress_timeout` | エクスポーター | ポッドがシャットダウンする際、ゲートウェイは停止する前に、残っているすべてのWALレコードをS3に送信しようとします。S3に到達できない場合、これはスタックします。ポッドはKubernetesのシャットダウン猶予期間が完全に終了するまで待機した後、強制終了され、WALボリュームはポッドとともに削除されます。待機した時間に関係なく、レコードは失われます。この設定は、進行がない場合にゲートウェイが待機する時間の上限を定めるため、シャットダウンがスタックした場合でも、猶予期間いっぱいまで保持するのではなく、ポッドをすばやく解放します。`30s`などの正の値を設定してください。デフォルトの`0`（無期限に待機）は、永続ボリューム用に設計されています — ポッドが再起動してもボリュームは存続し、ドレインが再開されます。WALはポッドとともに削除されるエフェメラルEBSボリュームを使用するため、ここでは`0`による利点はありません。| `0`（無期限に待機） | | `size` | Helmチャート | 各ポッドのWAL EBSボリュームのサイズ | `10Gi` |
+
+### WALが実行されていることを検証します [#validate-enable]
+
+```bash
+# Pods are Running
+kubectl get pods -n YOUR_NAMESPACE -l app.kubernetes.io/name=pipeline-control-gateway
+
+# Each pod has a bound WAL volume
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data
+
+# The /var/wal mount is present
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="wal-data")]}{"\n"}'
+
+# WAL is active in the logs
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "WAL ingest path ACTIVE|Everything is ready"
+```
+
+期待される結果：ポッド`Running`、`gp3-pcg-wal`上の`Bound`状態のポッドごとの`<pod>-wal-data` PVC、`/var/wal`マウント、および`✓ WAL ingest path ACTIVE architecture=disk-wal-drain-s3`の後に`Everything is ready`が続くログ行。
+
+検証に失敗した場合、またはWALがアクティブでもログが遅延または拒否される場合は、[ログ先行書き込みの問題](/docs/logs/federated-logs/troubleshooting#wal-issues)をご覧ください。
+
+WALの健全性をモニターするには、[「セットアップの健全性のモニター」](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health)を参照してください。
+
+## WALの無効化 [#disable]
+
+<Callout variant="important">
+Fluxを使用しないインストールの場合は、Helmアップグレードを実行する**前**に設定を無効にしてください。設定に`enabled: true`が残っている状態でEBSボリュームを削除すると、ゲートウェイは警告をログに記録し、インメモリバッファにフォールバックします。
+</Callout>
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="disable-flux">Fluxを使用</TabsBarItem> <TabsBarItem id="disable-fluxless">Fluxを使用しない</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="disable-flux">
+### ステップ1：簡略化された設定を更新してください [#disable-flux-config]
+
+簡略化された設定で`fedLogsWal.enabled: false`を設定し（またはブロックを完全に削除し）、デプロイします：
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+`enabled: false`の場合、ゲートウェイはインメモリバッファ上で動作し、`/var/wal`を使用しません。その他のすべての`fedLogsWal`フィールド（`dir`、`fsync_interval`、`disk_high_watermark`、`drain_no_progress_timeout`、および`size`）は無視されます。Agent Controlは、チャート値を介してEBSボリュームも削除します。Helmのアップグレードは必要ありません。
+</TabsPageItem>
+
+<TabsPageItem id="disable-fluxless">
+### ステップ1：簡略化された設定を更新してください [#disable-fluxless-config]
+
+簡略化された設定で`fedLogsWal.enabled: false`を設定し、デプロイします：
+
+```yaml
+fedLogsWal:
+  enabled: false
+```
+
+### ステップ2：HelmでEBSボリュームを削除します [#disable-fluxless-helm]
+
+```bash
+helm upgrade YOUR_RELEASE_NAME YOUR_PCG_CHART \
+  -n YOUR_NAMESPACE \
+  --set fedLogsWal.enabled=false \
+  --wait --timeout 5m
+
+kubectl rollout status deployment/pipeline-control-gateway -n YOUR_NAMESPACE
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### WALがオフであることを検証します [#validate-disable]
+
+```bash
+# No wal-data volume mount
+kubectl get deploy pipeline-control-gateway -n YOUR_NAMESPACE \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[*].name}{"\n"}'
+
+# No WAL PVCs
+kubectl get pvc -n YOUR_NAMESPACE | grep wal-data || echo "no WAL PVCs"
+
+# Gateway is running on the direct-to-S3 path
+kubectl -n YOUR_NAMESPACE logs deploy/pipeline-control-gateway \
+  -c pipeline-control-gateway --tail=80 \
+  | grep -E "S3 event-driven architecture ACTIVE|Everything is ready"
+```
+
+期待される結果：ボリュームリストに`wal-data`エントリがないこと、WAL PVCがないこと、およびログ行`✓ S3 event-driven architecture ACTIVE`があること。ログは引き続きインメモリバッファ経由でS3に到達します。
+
+## 関連記事 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federatedログのセットアップと設定" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federatedログ・パイプラインをセットアップし、AWSリソースをプロビジョニングして、データが流れていることを確認します。
+</DocTile>
+
+<DocTile title="Federatedログセットアップの管理" path="/docs/logs/federated-logs/manage-setups">
+Federatedログのセットアップを一時停止、削除し、健全性をモニターします。
+</DocTile>
+</DocTiles>
