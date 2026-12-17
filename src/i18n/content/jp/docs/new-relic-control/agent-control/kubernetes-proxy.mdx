@@ -1,0 +1,243 @@
+---
+title: KubernetesでAgent Controlのプロキシを設定する
+metaDescription: 'Learn how to configure Agent Control to work through a proxy on Kubernetes, including a proxy that inspects TLS with its own CA.'
+tags:
+  - new-relic-control
+  - agent-control
+  - proxy
+  - kubernetes
+freshnessValidatedDate: never
+translationType: machine
+---
+
+KubernetesにAgent Controlをインストールすると、それぞれがアウトバウンドネットワークrequestsを行う複数のコンポーネントがデプロイされます。ネットワークがプロキシ経由でトラフィックをルーティングする場合、各コンポーネントには独自のプロキシ設定が必要です。このページでは、独自の認証局（CA）でTLSを検査し、ユーザー名やパスワードを必要としないプロキシという、最も一般的な設定について説明します。
+
+以下のコンポーネントは、インストレーションおよび運用中にアウトバウンドrequestsを行います。それぞれ個別に設定されます。
+
+| コンポーネント                  | 何をするのか                              | Valuesキー                                            |
+| ------------------------ | ----------------------------------- | --------------------------------------------------- |
+| Fluxインストレーションジョブ         | `helm repo add`を実行し、Fluxをインストールします。 | `installation`                                      |
+| Flux `source-controller` | HelmチャートとOCIアーティファクトをダウンロードします。     | `agentControlCd.chartValues.flux2.sourceController` |
+| Agent Control            | OpAMP、OAuth2、およびFleet Controlの通信    | `agentControlDeployment.chartValues.proxy`          |
+| システムアイデンティティジョブ          | New Relicに対してシステムアイデンティティを作成します。    | `agentControlDeployment.chartValues.systemIdentity` |
+| サブエージェント                 | 独自のデータをNew Relicに送信します。             | 対象外です。[管理対象エージェント](#agents)をご覧ください。                 |
+
+## 設定アプローチ [#configuration-approach]
+
+プロキシ設定は専用のファイル`proxy-values.yaml`に保存し、Agent Controlのインストール時に追加の`--values`フラグを使用してHelmに渡します。Helmはこれを他の値とマージするため、他のファイルを編集する必要はありません。ステップ1から3では、ネームスペース、CA ConfigMap、およびそのファイルを作成します。ステップ4では、これを使用してAgent Controlをインストールします。
+
+<Callout variant="tip">
+プロキシが接続のトンネリングのみを行い、TLSを検査しない場合、CAは必要ありません。ステップ2をスキップし、ステップ3から`extraVolumes`、`extraVolumeMounts`、`volumes`、および`volumeMounts`のブロックを削除します。変数`HTTPS_PROXY`および`NO_PROXY`で十分です。
+</Callout>
+
+## プロキシ設定を使用したインストール [#install]
+
+### ステップ1：ネームスペースを作成する [#step-1]
+
+以下のすべてのコマンドで、Agent Controlをインストールするネームスペース（デフォルトは`newrelic-agent-control`）を使用してください。
+
+```bash
+kubectl create namespace newrelic-agent-control
+```
+
+### ステップ2：プロキシCAを含むConfigMapを作成する [#step-2]
+
+`proxy-ca.pem` は、PEM形式のプロキシのCAです。ステップ3のマウントで`subPath`として使用されるため、キーの名前は`ca-certificates.crt`にする必要があります。インストールする前にConfigMapを作成してください。
+
+```bash
+kubectl create configmap proxy-ca --from-file=ca-certificates.crt=./proxy-ca.pem -n newrelic-agent-control
+```
+
+### ステップ3：プロキシvaluesファイルを作成する [#step-3]
+
+以下のブロックを`proxy-values.yaml`として保存し、プロキシURLをご自身のものに置き換えてください。
+
+<Callout variant="caution">
+Helmは複数のファイルからマップをマージしますが、リストは全体を置き換えます。別のvaluesファイルですでに同じ場所のこれらのブロック（`extraEnv`、`extraVolumes`、`extraVolumeMounts`、`volumes`、または`volumeMounts`）のいずれかのリストが設定されている場合、最後の`--values`フラグのものが優先され、他のエントリは失われます。その場合は、それらのエントリを`proxy-values.yaml`にコピーしてください。
+</Callout>
+
+```yaml
+installation:
+  extraEnv:
+    - name: HTTPS_PROXY
+      value: http://proxy.example.com:8080
+    - name: NO_PROXY
+      value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+  extraVolumes:
+    - name: proxy-ca
+      configMap:
+        name: proxy-ca
+  extraVolumeMounts:
+    - name: proxy-ca
+      mountPath: /etc/ssl/certs/ca-certificates.crt
+      subPath: ca-certificates.crt
+
+agentControlCd:
+  chartValues:
+    flux2:
+      sourceController:
+        extraEnv:
+          - name: HTTPS_PROXY
+            value: http://proxy.example.com:8080
+          - name: NO_PROXY
+            value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+        volumes:
+          - name: proxy-ca
+            configMap:
+              name: proxy-ca
+        volumeMounts:
+          - name: proxy-ca
+            mountPath: /etc/ssl/certs/ca-certificates.crt
+            subPath: ca-certificates.crt
+
+agentControlDeployment:
+  chartValues:
+    proxy:
+      url: http://proxy.example.com:8080
+    extraVolumes:
+      - name: proxy-ca
+        configMap:
+          name: proxy-ca
+    extraVolumeMounts:
+      - name: proxy-ca
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+    systemIdentity:
+      extraVolumes:
+        - name: proxy-ca
+          configMap:
+            name: proxy-ca
+      extraVolumeMounts:
+        - name: proxy-ca
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+```
+
+`NO_PROXY` Kubernetes APIサービスのアドレスが含まれている必要があります。そうでない場合、Fluxはプロキシ経由でクラスタAPIに到達できず、`source-controller`がループで再起動します。例`10.0.0.0/8`は、サービスが`10.x.x.x`を使用するクラスタを対象としています。アドレスを確認し、その範囲外である場合は`NO_PROXY`に追加してください：
+
+```bash
+kubectl get service kubernetes -n default -o jsonpath='{.spec.clusterIP}'
+```
+
+Agent Controlのプロキシオプションの完全なリストについては、[Agent Control設定リファレンス](/docs/new-relic-control/agent-control/configuration-reference#proxy)をご覧ください。
+
+### 手順4：インストール [#step-4]
+
+インストールコマンドの最後の`--values`フラグとして`proxy-values.yaml`を追加してください：
+
+```bash
+helm upgrade --install agent-control-bootstrap newrelic/agent-control-bootstrap \
+  -n newrelic-agent-control --create-namespace \
+  --values <your-values-file>.yaml --values proxy-values.yaml
+```
+
+プロキシ設定がHelmによって最後に適用されるように、独自のvaluesファイルの後に配置してください。
+
+#### マージされた値の例 [#merged-example]
+
+```yaml
+global:
+  cluster: my-cluster
+  licenseKey: 0123456789abcdef0123456789abcdef01234567
+
+installation:
+  extraEnv:
+    - name: HTTPS_PROXY
+      value: http://proxy.example.com:8080
+    - name: NO_PROXY
+      value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+  extraVolumes:
+    - name: proxy-ca
+      configMap:
+        name: proxy-ca
+  extraVolumeMounts:
+    - name: proxy-ca
+      mountPath: /etc/ssl/certs/ca-certificates.crt
+      subPath: ca-certificates.crt
+
+agentControlCd:
+  chartValues:
+    flux2:
+      sourceController:
+        extraEnv:
+          - name: HTTPS_PROXY
+            value: http://proxy.example.com:8080
+          - name: NO_PROXY
+            value: ".cluster.local.,.cluster.local,cluster.local,.svc,127.0.0.0/8,10.0.0.0/8"
+        volumes:
+          - name: proxy-ca
+            configMap:
+              name: proxy-ca
+        volumeMounts:
+          - name: proxy-ca
+            mountPath: /etc/ssl/certs/ca-certificates.crt
+            subPath: ca-certificates.crt
+
+agentControlDeployment:
+  chartValues:
+    proxy:
+      url: http://proxy.example.com:8080
+    extraVolumes:
+      - name: proxy-ca
+        configMap:
+          name: proxy-ca
+    extraVolumeMounts:
+      - name: proxy-ca
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+    systemIdentity:
+      organizationId: 11111111-2222-3333-4444-555555555555
+      parentIdentity:
+        clientId: example-client-id
+        clientSecret: example-client-secret
+      extraVolumes:
+        - name: proxy-ca
+          configMap:
+            name: proxy-ca
+      extraVolumeMounts:
+        - name: proxy-ca
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+    config:
+      fleet_control:
+        fleet_id: example-fleet-id
+```
+
+### 手順5：検証 [#step-5]
+
+次の点をチェックします。
+
+* ポッドは実行中です：`kubectl get pods -n newrelic-agent-control`。
+* 両方のFluxリリースが準備完了です：`kubectl get helmrelease -n newrelic-agent-control`。
+* ログには`x509`や接続エラーはありません：`kubectl logs -n newrelic-agent-control deploy/agent-control`。
+
+#### 各コンポーネントにプロキシがあることを確認してください。 [#check-components]
+
+インストレーションおよびシステムアイデンティティジョブは成功すると削除されるため、`kubectl exec`と`kubectl logs`はそれらに到達できません。Helmはそれらのマニフェストを保持するため、`helm get hooks`を使用して読み取ってください。そのコンポーネントにプロキシが存在しない場合、各コマンドは何も出力しません。
+
+| コンポーネント                  | コマンド                                                                                                                                                                        | 想定される出力                                             |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Fluxインストレーションジョブ         | `helm get hooks agent-control-bootstrap -n newrelic-agent-control \| grep -iE proxy`                                                                                        | `HTTPS_PROXY`、`NO_PROXY`、および`proxy-ca`ボリューム         |
+| システムアイデンティティジョブ          | `helm get hooks agent-control-deployment -n newrelic-agent-control \| grep -iE proxy`                                                                                       | `--proxy-url "<your proxy URL>"` および`proxy-ca`ボリューム |
+| Flux `source-controller` | `kubectl get deploy source-controller -n newrelic-agent-control -o jsonpath='{range .spec.template.spec.containers[*].env[*]}{.name}={.value}{"\n"}{end}' \| grep -i proxy` | `HTTPS_PROXY=...` および `NO_PROXY=...`                |
+| Agent Control            | `kubectl get cm local-data-agent-control -n newrelic-agent-control -o yaml \| grep -n -i -A3 proxy`                                                                         | `proxy:` および `url: <your proxy URL>`                |
+
+最初のコマンドはアンインストールジョブにも一致しますが、これは想定される動作です。
+
+Agent Controlは使用するプロキシをログに記録しません。トラフィックがプロキシを経由していることを確認するには、プロキシのログで`system-identity-oauth.service.newrelic.com`や`publickeys.newrelic.com`などのNew Relicホストを確認してください。Agent Controlのログにある`HTTP Error 502 Bad Gateway`も、リクエストがプロキシに到達したことを意味します。
+
+プロキシ関連のエラーが表示された場合は、[プロキシの問題をトラブルシューティングしてください](/docs/new-relic-control/agent-control/troubleshooting#k8s-proxy)。
+
+## インストレーション後 [#after-installation]
+
+### CAのローテーション [#rotate-ca]
+
+`subPath`でマウントされたファイルはConfigMapを更新しても変更されないため、実行中のポッドは古いCAを保持します。ConfigMapを置き換えた後、コンポーネントを再起動してください：
+
+```bash
+kubectl rollout restart deployment -n newrelic-agent-control
+```
+
+## 管理対象エージェント [#agents]
+
+Agent Controlでプロキシを設定しても、その管理対象エージェントには設定されません。このページでは、エージェントについては説明しません。各エージェントには独自のプロキシ設定があり、正確なキーはそのエージェントのドキュメントに記載されています。エージェントのトラフィックがプロキシを経由する必要がある場合は、各エージェントの設定で指定してください。プロキシがTLSを検査する場合は、同じ方法でそこにプロキシCAをマウントしてください。

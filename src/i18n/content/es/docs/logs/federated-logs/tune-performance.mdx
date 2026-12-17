@@ -1,0 +1,179 @@
+---
+title: Ajuste del rendimiento de los logs federados
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Control how quickly new Federated Logs become queryable and how much S3 write cost you incur by tuning three gateway batching settings.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+El <DNT>Pipeline Control gateway</DNT> no escribe cada línea de log en el almacenamiento en el momento en que llega. Escribir cada registro de forma individual crearía una gran cantidad de archivos pequeños y aumentaría los costos de escritura en S3. En su lugar, reúne los registros de log en un grupo y los escribe como un solo archivo cuando el grupo es lo suficientemente grande.
+
+Puede controlar la frecuencia con la que se escriben los grupos mediante tres ajustes. Escribir con mayor frecuencia → menor tiempo hasta que se pueda consultar, mayor costo de escritura en S3. Escribir con menos frecuencia → menor costo, mayor tiempo hasta que sea consultable. Ningún ajuste mejora ambos.
+
+## Configuración de la agrupación por lotes [#settings]
+
+Un grupo de registros de log se escribe en S3 como un solo archivo en cuanto se alcanza **cualquiera** de estos tres límites (el que ocurra primero):
+
+### `max_batch_size` —un límite de recuento de registros [#max-batch-size]
+
+Cuántos registros de log recopila el <DNT>gateway</DNT> antes de escribir en S3. Redúzcalo para escribir con más frecuencia (menor tiempo hasta poder consultar, mayor costo). Auméntelo para escribir con menor frecuencia (menor costo, mayor tiempo hasta poder consultar). El valor predeterminado es 25 000.
+
+### `max_batch_bytes` —un límite de tamaño de datos [#max-batch-bytes]
+
+Esto limita el tamaño de cada lote escrito en S3. No limita la memoria del pod. Aumentar `max_batch_size` o `max_batch_bytes` aumenta el uso máximo de memoria, así que vigile la memoria del pod y aumente el límite de memoria si es necesario. El valor predeterminado es 50 MB/52 428 800 bytes.
+
+### `flush_interval` —un límite de tiempo [#flush-interval]
+
+El tiempo máximo que el <DNT>gateway</DNT> espera antes de escribir los registros que se hayan acumulado, incluso si el grupo no está lleno. Sin este límite, los registros podrían esperar mucho tiempo durante períodos de bajo volumen de logs cuando el grupo se llena lentamente. El temporizador solo desencadena una escritura si hay registros en espera. No produce escrituras vacías. Con un alto volumen, el grupo generalmente se llena antes de que el temporizador se active, por lo que el temporizador rara vez desencadena una escritura. El valor predeterminado es 5 segundos.
+
+## Qué ajuste desencadena una escritura [#write-trigger]
+
+Una escritura se desencadena por el límite que se alcance primero. El tiempo efectivo entre escrituras es:
+
+```
+time between writes = the smallest of:
+  - flush_interval                              (the time limit)
+  - time to reach max_batch_size records        (the record count limit)
+  - time to reach max_batch_bytes of data       (the size limit)
+```
+
+Qué límite desencadena las escrituras en la práctica depende del volumen de logs:
+
+| El volumen de logs                       | Qué suele desencadenar una escritura                                                             | Configuración para ajustar |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------- |
+| **Bajo**                                 | El límite de tiempo (`flush_interval`) —los registros se acumulan lentamente                     | `flush_interval`           |
+| **Medio/Alto**                           | El recuento de registros (`max_batch_size`) —los registros se acumulan rápidamente               | `max_batch_size`           |
+| **Recuento de registros alto + elevado** | El límite de tamaño (`max_batch_bytes`) —el tamaño se alcanza antes que el recuento de registros | `max_batch_bytes`          |
+
+<Callout variant="important">
+Ajustar un límite que actualmente no desencadena escrituras no tiene ningún efecto. Por ejemplo, aumentar `max_batch_size` no hace nada a bajo volumen si el límite de tiempo ya desencadena las escrituras primero.
+</Callout>
+
+Para identificar qué límite desencadena las escrituras, ejecute:
+
+```sql
+FROM Metric SELECT sum(otelcol_icebergexporter_batches_flushed_by_reason)
+WHERE service.name = 'pipeline-control-gateway'
+FACET flush_reason SINCE 1 hour ago
+```
+
+Los valores de `flush_reason` son `max_size`, `max_bytes`, `timeout` y `shutdown`.
+
+## Costo y tiempo hasta que se pueda consultar [#cost-time-until-queryable]
+
+Tanto el costo como el tiempo hasta poder consultar dependen de una cosa: la frecuencia con la que se escribe un grupo. Siempre se mueven en direcciones opuestas.
+
+| Frecuencia de escritura                          | Tiempo hasta que se pueda consultar | Costo de escritura en S3          |
+| ------------------------------------------------ | ----------------------------------- | --------------------------------- |
+| **A menudo** (grupos pequeños / intervalo corto) | Bajo                                | Mayor —muchas escrituras pequeñas |
+| **Rara vez** (grupos grandes/intervalo largo)    | Alto                                | Inferior                          |
+
+### Costo [#cost]
+
+Cada vez que se escribe un grupo, el <DNT>gateway</DNT> realiza una solicitud de escritura en S3. El costo de escritura en S3 es proporcional a la cantidad de escrituras:
+
+```
+cost ∝ number of writes = time period ÷ time between writes
+```
+
+Menos grupos y más grandes → menos requests de escritura → menor costo. El tamaño que puede darle a un grupo de forma segura está limitado por la memoria disponible de <DNT>gateway pod&apos;s</DNT>. Las escrituras más frecuentes también producen más archivos pequeños, lo que aumenta el trabajo de confirmación y compactación, y puede ralentizar las consultas hasta que la compactación se ponga al día.
+
+### Tiempo hasta que se pueda consultar [#time-until-queryable]
+
+El tiempo hasta que es consultable es cuánto tiempo después de que se genera un registro de log este se vuelve consultable. Está compuesto por:
+
+```
+Time until queryable ≈ time between writes   (accumulation — what you control)
+              + ~5 seconds     (S3 write, notification, and commit — roughly fixed)
+```
+
+La parte que controla con esta configuración es el primer término —cuánto tiempo espera un registro antes de que se escriba su grupo. Los otros dos términos son prácticamente fijos y no se ajustan aquí.
+
+## Configure los ajustes [#configure]
+
+Configure estos tres valores dentro de un bloque `performance` en la configuración simplificada en <DNT>Pipeline Control</DNT>. Hay dos lugares donde puede colocarlo. Los valores se resuelven **por campo** con esta precedencia:
+
+**Valor de partición → valor de configuración → valor predeterminado integrado**
+
+Todo lo que deje sin establecer pasa al siguiente nivel y finaliza en los valores predeterminados integrados (`flush_interval: "5s"`, `max_batch_size: 25000`, `max_batch_bytes: 52428800`). Una configuración que no establece nada mantiene el comportamiento existente sin cambios.
+
+### Por partición —en el paso `fedlogsExporter` [#per-partition]
+
+Configure `performance` en el exportador de una partición para ajustar solo esa partición. Cada partición se completa previamente con los valores predeterminados. Cambie solo los valores que desee sobrescribir.
+
+```yaml
+fedlogsExporter/<partitionId>:
+  performance:
+    flush_interval: "5s"
+    max_batch_size: 25000
+    max_batch_bytes: 52428800
+  config:
+    # ...storage / catalog / authentication — leave unchanged
+```
+
+### Por configuración —en el paso `split/Fedlogs` [#per-setup]
+
+Establezca `performance` en el enrutador de particiones de la configuración para definir un respaldo para esta. Debido a que las particiones se completan previamente con los tres valores, una partición solo recurre a un valor de configuración para un campo que elimine del bloque `performance` de la partición.
+
+```yaml
+split/Fedlogs_<setupId>:
+  kind: "fedlogs_partition_routing"
+  performance:
+    flush_interval: "30s"
+    max_batch_size: 100000
+  # ...
+```
+
+### Ejemplo de precedencia [#precedence-example]
+
+Dados los dos bloques anteriores, la partición `<partitionId>` se resuelve en:
+
+* `flush_interval: "5s"` y `max_batch_size: 25000` —del bloque de partición
+* `max_batch_bytes: 52428800` —el valor predeterminado integrado (ningún nivel lo configuró)
+
+El bloque de configuración no tiene ningún efecto sobre `<partitionId>` porque los tres campos están definidos en su bloque de partición. Para que se aplique un valor de configuración, elimine el campo del bloque `performance` de la partición. Una partición con `flush_interval` eliminado, por ejemplo, pasaría a `flush_interval: "30s"` de la configuración.
+
+## Puntos de partida por volumen [#starting-points]
+
+Los valores adecuados dependen del volumen de logs que maneje un <DNT>gateway pod</DNT>. Las tablas que aparecen aquí ofrecen puntos de partida modelados para tres niveles de volumen, asumiendo un tamaño de registro promedio de -1.3 KB.
+
+Las cifras de escrituras/día son **por partición, por pod**. Para estimar el total: `total writes/day ≈ pods × partitions × 86,400 ÷ seconds between writes`. Los pods de Gateway se escalan automáticamente, por lo que el volumen por pod cambia a medida que la flota se escala. Vuelva a comprobar qué límite desencadena las escrituras después de eventos de escalado significativos.
+
+<Callout variant="tip">
+Estos son **puntos de partida para realizar ajustes**, no resultados garantizados. Monitoree el tiempo real hasta que se pueda consultar y los costos de S3 después de aplicarlos, y luego ajústelos.
+</Callout>
+
+### Bajo volumen — -1 MB/s por pod (-770 registros/s) [#low-volume]
+
+A bajo volumen, los registros se acumulan lentamente, por lo que el límite de tiempo (`flush_interval`) es lo que desencadena las escrituras. Ajustar las otras dos opciones tiene poco efecto con este volumen.
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tiempo entre escrituras | -Tiempo hasta que sea consultable | Escrituras/día en S3 (por partición, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ------------------------ | --------------------------------- | --------------------------------------------- |
+| **Menor latencia** | 1 s              | 5000             | 50 MB             | -1 s                     | -6 s                              | Más alto (-86k escrituras/día)                |
+| **Equilibrado**    | 30 años          | 25 000           | 50 MB             | -30s                     | -35s                              | Bajo (-2.9k escrituras/día)                   |
+| **Menor costo**    | 60s              | 200 000          | 64 MB             | -60 s                    | -65 s                             | La más baja (-1.4k escrituras/día)            |
+
+### Volumen medio —-5 MB/s por pod (-3850 registros/s) [#medium-volume]
+
+Los lotes se llenan rápidamente, por lo que `max_batch_size` controla el vaciado (y `max_batch_bytes` en el extremo de bajo costo).
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tiempo entre escrituras | -Tiempo hasta que sea consultable | Escrituras/día en S3 (por partición, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ------------------------ | --------------------------------- | --------------------------------------------- |
+| **Menor latencia** | 5s               | **5000**         | 50 MB             | -1.3 s                   | -6 s                              | El más alto (-66k escrituras/día)             |
+| **Equilibrado**    | 30 años          | **25 000**       | 50 MB             | -6.5s                    | -12 s                             | Medio (-13k escrituras/día)                   |
+| **Menor costo**    | 60s              | 200 000          | **64 MB**         | -13.4s                   | -18 s                             | Más bajo (-6.4k escrituras/día)               |
+
+### Volumen alto —-10 MB/s por pod (-7700 registros/s) [#high-volume]
+
+El mismo patrón que el volumen medio: `max_batch_size` controla las opciones de menor latencia, `max_batch_bytes` controla la opción de menor costo. Los Gateways con mayor carga pueden operar a tasas más altas por pod. Comience desde esta fila y compruebe qué límite desencadena las escrituras.
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tiempo entre escrituras | -Tiempo hasta que sea consultable | Escrituras/día en S3 (por partición, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ------------------------ | --------------------------------- | --------------------------------------------- |
+| **Menor latencia** | 5s               | **5000**         | 50 MB             | -0.65s                   | -6 s                              | El más alto (-133k escrituras/día)            |
+| **Equilibrado**    | 30 años          | **25 000**       | 50 MB             | -3.25s                   | -8s                               | Medio (-27k escrituras/día)                   |
+| **Menor costo**    | 60s              | 200 000          | **64 MB**         | -6.7s                    | -12 s                             | Más bajo (-13k escrituras/día)                |
