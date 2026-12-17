@@ -360,6 +360,30 @@ Inline {'{requests}'} too.
   expect(mdx).toContain(`Inline {'{requests}'} too.`);
 });
 
+// from nrql/nrql-syntax-clauses-functions.mdx: a bare `{attributes}` in a JSX
+// attribute is a JS expression, so the page compiles and then throws
+// `ReferenceError` at render (#26622, #27125)
+test('keeps literal braces in JSX attributes escaped', async () => {
+  const input = `
+<Collapser
+  title={<InlineCode>dimensions(include: &#123;attributes&#125;)</InlineCode>}
+>
+  Body
+</Collapser>
+
+<Collapser title={<>Uses {'{x}'}</>}>
+  Body
+</Collapser>
+  `;
+
+  const mdx = await deserializeHTML(await serializeMDX(input));
+
+  expect(mdx).toContain(
+    `title={<InlineCode>dimensions(include: &#123;attributes&#125;)</InlineCode>`
+  );
+  expect(mdx).toContain(`title={<>Uses {'{x}'}</>`);
+});
+
 test('round-trips custom heading ids that contain underscores', async () => {
   const input = '## Review goals [#review_goals]';
 
