@@ -485,8 +485,10 @@ test('writes bold that ends in CJK punctuation as <strong>', async () => {
 });
 
 test('moves a space the vendor puts inside bold out of it', async () => {
-  const html = (await serializeMDX('Go to **Alerts** to see them.'))
-    .replace('Alerts</strong> to see them.', 'Alertas </strong>para verlas.');
+  const html = (await serializeMDX('Go to **Alerts** to see them.')).replace(
+    'Alerts</strong> to see them.',
+    'Alertas </strong>para verlas.'
+  );
 
   const output = await deserializeHTML(html);
 
@@ -533,6 +535,20 @@ Some text.
   expect(output).not.toContain('<DNT>/*');
   expect(() => compileMDX(output)).not.toThrow();
   expect(render(output)).not.toContain('/*');
+});
+
+test('keeps a JSX <p> with only inline content on one line', async () => {
+  const input = `
+<p><strong>How to check</strong></p>
+\`\`\`bash
+ls
+\`\`\`
+  `;
+
+  const output = await deserializeHTML(await serializeMDX(input));
+
+  expect(output).toContain('<p><strong>How to check</strong></p>');
+  expect(render(output)).toContain('<p><strong>How to check</strong></p>');
 });
 
 test.run();

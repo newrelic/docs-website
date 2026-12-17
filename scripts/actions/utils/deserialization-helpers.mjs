@@ -137,4 +137,4 @@ const deserializeComponent = (
   return newNode;
 };
 
-export { deserializeComponent, deserializeJSValue };
+export { PHRASING_TYPES, deserializeComponent, deserializeJSValue };

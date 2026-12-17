@@ -229,6 +229,8 @@ const processor = unified()
       tr: component,
       td: component,
       th: component,
+      // a JSX <p> (`<p>**Title**</p>`); plain paragraphs have no data-type
+      p: component,
       span: component,
       div: component,
       pre: component,
