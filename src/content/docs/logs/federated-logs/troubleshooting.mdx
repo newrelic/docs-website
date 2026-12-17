@@ -1,0 +1,520 @@
+---
+title: Troubleshoot Federated Logs
+type: troubleshooting
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Troubleshooting
+metaDescription: "Diagnose and resolve common Federated Logs issues: no logs appear, logs delayed or missing, degraded setup health, and type-conflict query results."
+redirects: []
+freshnessValidatedDate: 2026-12-16
+---
+
+This page helps you diagnose and fix issues with <DNT>Federated Logs</DNT>. It covers issues during setup, issues during operation and querying, <DNT>Flink</DNT> job issues, and write-ahead log (WAL) issues.
+
+For issues specific to the <DNT>Pipeline Control gateway</DNT>, such as installation, DNS and certificates, data reception, and performance, refer to [Troubleshooting Pipeline Control gateway](/docs/new-relic-control/pipeline-control/troubleshooting/gateway-issues).
+
+## Setup issues [#setup-issues]
+
+### `terraform plan` rejects your setup or partition name [#invalid-name]
+
+**Problem**: Terraform rejects the setup or partition name.
+
+**Symptoms**:
+
+* `terraform plan` returns a validation error mentioning `setup_name` or a partition table name, before anything gets created.
+* With `Log_Federated` as a partition name, the error doesn't appear at the top level. It appears only when Terraform reaches the partition module, so it can look like it comes from somewhere deeper than expected.
+
+**Solution**:
+
+1. **Check the setup name.** `setup_name` must use lowercase letters, numbers, and hyphens only, be 3–26 characters, and not start or end with a hyphen.
+2. **Check the partition names.** Names in `partition_tables` must start with `Log_`, such as `Log_my_partition`.
+3. **Don't use `Log_Federated`** as a partition name, in any casing. That name is reserved for the default partition. To change the default partition's retention, use `default_table_setting`.
+
+### `terraform apply` fails with a `NEW_RELIC_API_KEY` error [#api-key-missing]
+
+**Problem**: To call NerdGraph, both `data-processing.tf` and `federated-logs.tf` need your New Relic user API key set as the `NEW_RELIC_API_KEY` environment variable.
+
+**Symptoms**:
+
+* Running `terraform apply` for `data-processing.tf` or `federated-logs.tf` fails with an error mentioning `NEW_RELIC_API_KEY`.
+* If you never exported the variable, Terraform can fail with a Python error such as `KeyError: 'NEW_RELIC_API_KEY'`.
+
+**Solution**:
+
+In the terminal or CI/CD pipeline where you run `terraform apply`, export the variable, then run `terraform apply` again:
+
+```bash
+export NEW_RELIC_API_KEY="your-api-key"
+```
+
+### `terraform apply` fails with a "no license key available" error [#license-key-missing]
+
+**Problem**: To let Flink send metrics, `data-processing.tf` needs your New Relic license key set as the `NEW_RELIC_LICENSE_KEY` environment variable. `federated-logs.tf` doesn't need it.
+
+**Symptoms**:
+
+* Running `terraform apply` for `data-processing.tf` fails with `Error: no license key available. Set var.newrelic_license_key or the NEW_RELIC_LICENSE_KEY environment variable.`
+
+**Solution**:
+
+In the terminal or CI/CD pipeline where you run `terraform apply`, export it first:
+
+```bash
+export NEW_RELIC_LICENSE_KEY="your-license-key"
+```
+
+### `data-processing.tf` fails downloading the Flink JAR [#flink-jar-download-fails]
+
+**Problem**: The Flink JAR download fails.
+
+**Symptoms**:
+
+* `terraform apply` on `data-processing.tf` fails with either `Access denied to ... (HTTP 401/403)` or `JAR not found at ... (HTTP 404)`.
+
+**Solution**:
+
+* **401/403**: S3 denied access to the JAR in the public `nr-downloads-main` bucket, usually because of your VPC endpoint policy. Update the policy to allow `s3:GetObject` on that bucket for your Terraform runner.
+* **404**: `flink_iceberg_commit_worker_version` is set to a version that doesn't exist. Double-check the version string you're passing.
+
+### `federated-logs.tf` fails with "No AWS Connection Entity found for fleet_entity_guid" [#fleet-entity-not-found]
+
+**Problem**: `federated-logs.tf` can't find the fleet connection if `data-processing.tf` hasn't been applied yet, or if you passed the wrong `fleet_entity_guid`.
+
+**Symptoms**:
+
+* `terraform apply` on `federated-logs.tf` fails because it can't find the fleet connection it expects, with the error "No AWS Connection Entity found for fleet_entity_guid".
+
+**Solution**:
+
+Apply `data-processing.tf` first, then pass its `fleet_entity_guid` output into `federated-logs.tf`.
+
+### In a cross-account setup, files land in S3 but queries return nothing, with no error [#cross-account-metadata-silent]
+
+**Problem**: If you deployed `federated-logs.tf` in a different AWS account than `data-processing.tf`, the SQS queue rejects EventBridge deliveries from the storage account unless its ID is in `allowed_source_account_ids`.
+
+**Symptoms**:
+
+* Everything applies without error.
+* The data never becomes queryable, even past the usual metadata lag described in [Files appear in S3, but querying the partition returns no rows](#logs-not-queryable).
+
+**Solution**:
+
+Add the storage account's ID to `allowed_source_account_ids` in `data-processing.tf`, then re-apply it. To confirm, check the `FailedInvocations` metric for the EventBridge rule in the storage account.
+
+### A new setup or partition isn't receiving logs [#new-setup-partition-not-receiving]
+
+**Problem**: You created a new setup or partition, but no logs arrive in it.
+
+**Solution**:
+
+1. **Confirm Terraform applied successfully** for the setup or partition, with no errors.
+2. **Confirm you finished the guided flow**, including routing conditions and confirming the deployment in Fleet Control.
+3. **Run the end-to-end check** described in [Set up and configure Federated Logs](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup) to validate the pipeline.
+4. Confirm your new partition appears under **Logs > Data Partitions > Federated Logs**.
+
+## Operational and querying issues [#operational-querying-issues]
+
+To check the health of your setups, the Flink job, and the write-ahead log, refer to [Monitor setup health](/docs/logs/federated-logs/monitor-setup-health). Most data-flow problems can also be diagnosed from the **Data Throughput**, **Data Drop Events**, and **E2E Latency** widgets of the gateway essential monitoring dashboard. If a symptom below points to your gateway or AWS resources, that dashboard is the fastest place to confirm it.
+
+### No logs appear in your federated partition [#no-logs-appear]
+
+**Problem**: After setup, querying your partition returns no rows. For example, `SELECT * FROM Log_federated SINCE 1 hour ago` returns nothing.
+
+**Solution**:
+
+1. **Confirm logs are reaching the gateway.** On the gateway essential monitoring dashboard, check **Data Throughput (MB/s)**. If it's zero, logs aren't arriving at the gateway. Verify your log forwarders point to the gateway endpoint. Refer to [Modify agent configuration](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/).
+2. **Check the gateway logs for errors.** Look for startup, credential, or S3-write errors:
+
+   ```shell
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "error|panic|assumerole|credential|accessdenied|putobject"
+   ```
+3. **Check your routing conditions.** Confirm the conditions you set during setup match the logs you're sending. Attribute names and values are case-sensitive.
+4. **Confirm the gateway deployment was applied.** In Fleet Control, verify the deployment you created during setup shows as **Confirmed**.
+5. **Check that files are landing in S3:**
+
+   ```bash
+   aws s3 ls s3://<your-bucket>/<your-prefix>/ --recursive | tail
+   ```
+
+   If files are landing but you still can't query the data, refer to [Files appear in S3, but querying the partition returns no rows](#logs-not-queryable).
+
+<Callout variant="tip">
+Run the end-to-end check described in [Set up and configure Federated Logs](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup) to confirm the full pipeline from your gateway to New Relic.
+</Callout>
+
+### Logs are delayed, or fewer than expected [#logs-delayed-missing]
+
+**Problem**: You're finding gaps in your Federated Logs, or seeing fewer logs than you expect.
+
+**Solution**:
+
+1. **Check for dropped data.** On the gateway essential monitoring dashboard, look at **Data Drop Events**. If WAL is enabled, this widget doesn't report WAL drops, because those in-memory metrics aren't reported on WAL fleets. Run the query in [Monitor WAL health](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health) instead, then refer to [Write-ahead log issues](#wal-issues). A non-zero value means the gateway dropped data — for example, when an internal queue fills up. Logs can be dropped even when they match your routing conditions.
+2. **Check whether the gateway is overloaded.** Review **Data Throughput** and **Service Health**. If throughput is near capacity, reduce the volume routed to federated storage by tightening your routing conditions, or scale up your gateway. Refer to [Sizing and scaling](/docs/new-relic-control/pipeline-control/gateway/sizing-and-scaling) for guidance.
+3. **Allow for normal metadata lag.** New log files typically become queryable within seconds of being written, depending on your batching settings. Refer to [Time until queryable](/docs/logs/federated-logs/tune-performance#latency).
+
+### Files appear in S3, but querying the partition returns no rows [#logs-not-queryable]
+
+**Problem**: Parquet files are landing in your S3 bucket, but querying the partition returns nothing beyond the normal metadata lag.
+
+**Solution**:
+
+1. To rule out normal metadata lag, **wait a few seconds, or up to your [flush interval](/docs/logs/federated-logs/tune-performance#flush-interval) plus about 5 seconds,** and query again.
+2. **Check the metadata-update resources** in the AWS account where you applied `data-processing.tf`.
+
+After a file lands in S3, an EventBridge rule sends a notification about it to an SQS queue. An Amazon Managed Service for Apache Flink application reads each notification and commits the file to the table's metadata, which makes its logs queryable. If Flink can't commit a file, the notification moves to a dead-letter queue, a separate queue that holds failed messages. Check each stage in the following order:
+
+1. The Flink application is <DNT>**Running**</DNT>. If it isn't, refer to [Files land in S3, but the Flink application isn't running](#flink-not-running).
+2. The SQS queue is receiving messages and its backlog isn't growing. If it stays empty, check that the EventBridge rule exists in your storage account.
+3. The dead-letter queue (`<prefix>-flink-sqs-dlq`) is empty. If it has messages, Flink couldn't commit those files. Refer to [The dead-letter queue has messages](#dlq-messages).
+
+### A column is null or has an unexpected value [#column-null-unexpected]
+
+**Problem**: The same attribute arrives with different data types across your applications — for example, `status_code` as an integer from one service and a string from another. Some values end up in a fallback `attributes` column instead of the typed column.
+
+**Symptoms**:
+
+* A query column is null even though your application sent a value.
+* A column holds a value that looks wrong.
+
+**Solution**:
+
+Use the type-conflict query pattern with `jparse`, described in [Query columns with type conflicts](/docs/logs/federated-logs/query-federated-logs#type-conflicts), to retrieve every value for the column. To prevent the conflict going forward, normalize the attribute's data type — either with a gateway transform, or at the log source so every service sends the same type.
+
+If compaction or a query reports `Unsupported type` or a cast error on a column, a file's type for that column disagrees with the table. [Contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) with the table and column name.
+
+### A setup shows Degraded health [#setup-degraded]
+
+**Problem**: Degraded means New Relic's check of your AWS resources found a read or write failure, most often because of a revoked permission or a deleted resource.
+
+**Symptoms**:
+
+* The [setup list](/docs/logs/federated-logs/monitor-setup-health#health) shows **Degraded** for one of your setups.
+
+**Solution**:
+
+1. **Check the gateway.** On the gateway essential monitoring dashboard, review the affected cluster.
+2. **Confirm the IAM roles and policies exist.** Make sure the roles and policies for this setup still exist and haven't been modified.
+3. **Confirm the storage resources exist.** Make sure the S3 bucket and Glue catalog table for this setup still exist.
+4. **Contact New Relic support** if you can't identify the cause. Include the time window the setup degraded and the information in [Information to gather for support](#support-information).
+
+A degraded setup that's also paused can't be re-enabled until you resolve the underlying access issue.
+
+## Flink job issues [#flink-job-issues]
+
+These issues involve the Flink job, which reads a queue message for each new file in S3 and commits the file to your table.
+
+
+### Files land in S3, but the Flink application isn't running [#flink-not-running]
+
+**Problem**: The application is stopped or never started, so nothing reads the queue.
+
+**Symptoms**:
+
+* Logs don't become queryable.
+* The queue backlog grows.
+* The setup shows **Degraded** with "No commit metrics reported for this setup".
+
+**Solution**:
+
+1. Check the application status. On the dashboard's **Data Processing - SQS & Flink** page, **Flink Uptime vs Downtime** shows Uptime at zero or Downtime rising. Or run:
+
+   ```bash
+   aws kinesisanalyticsv2 describe-application --application-name <prefix>-flink-application --query "ApplicationDetail.ApplicationStatus"
+   ```
+
+    - If the status is `READY`, it means the application is stopped or was never started. Start it from the Managed Service for Apache Flink console, or run `aws kinesisanalyticsv2 start-application --application-name <prefix>-flink-application`.
+    - If it returns to `READY` after every `terraform apply`, check that `start_application` isn't set to `false` in `data-processing.tf`, and that the role that runs Terraform has `kinesisanalyticsv2:StartApplication`.
+
+2. Confirm that **Queue Depth — Visible Messages** falls to zero.
+
+### Commits fail [#commits-fail]
+
+**Problem**: The Flink job can't commit batches to the table.
+
+**Symptoms**:
+
+* Logs are missing from queries.
+* The following query, described in [Monitor Flink job health](/docs/logs/federated-logs/monitor-setup-health#monitor-flink-job-health), returns one or more Failed batches, or **Iceberg Commit Activity** shows failures:
+
+  ```sql
+  FROM Metric SELECT
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+    average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+    average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+  WHERE service.name = 'flink-iceberg-commit-worker'
+  FACET setupName SINCE 1 hour ago
+  ```
+
+**Solution**:
+
+1. If the preceding query returns no data, confirm that `enable_metrics` isn't `false` in `data_processing`. The Flink job doesn't send metrics when it is.
+2. To identify why batches failed, run the following query:
+
+   ```sql
+   FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+   WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+   FACET errorCategory, setupName SINCE 1 hour ago
+   ```
+
+3. Match the `errorCategory` to an action:
+
+   <table>
+     <thead>
+       <tr>
+         <th>`errorCategory`</th>
+         <th>Description</th>
+         <th>Action</th>
+       </tr>
+     </thead>
+     <tbody>
+       <tr>
+         <td>`ASSUME_ROLE_FAILURE`</td>
+         <td>The application can't assume the setup's `pcg-writer` role</td>
+         <td>Fix the role and access in step 4</td>
+       </tr>
+       <tr>
+         <td>`ACCESS_DENIED`</td>
+         <td>The `pcg-writer` role is denied on S3, Glue, or KMS</td>
+         <td>Fix the role and access in step 4</td>
+       </tr>
+       <tr>
+         <td>`OPTIMISTIC_LOCK_CONFLICT`</td>
+         <td>Another writer changed the table at the same moment. The application retries on its own.</td>
+         <td>A single occurrence needs no action. If it persists, stop whatever else is writing to the table, such as a manual script.</td>
+       </tr>
+       <tr>
+         <td>`SCHEMA_CONFLICT`, `VALIDATION_ERROR`, `NOT_FOUND`</td>
+         <td>A file or table that the application can't commit</td>
+         <td>Inspect the failed message, as described in [The dead-letter queue has messages](#dlq-messages). For wrong or missing column values, refer to [A column is null or has an unexpected value](#column-null-unexpected).</td>
+       </tr>
+       <tr>
+         <td>Any other value</td>
+         <td>The cause isn't recognized</td>
+         <td>[Contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) with the `errorMessage` text</td>
+       </tr>
+     </tbody>
+   </table>
+
+4. To fix the role and access:
+
+  - First, find the error in the application's log group:
+
+      ```bash
+      aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"Failed to assume role"'
+      ```
+
+  - Next, confirm that the setup's `pcg-writer` role exists, and that its trust policy and `fleet_entity_guid` tag match the `fleet_entity_guid` output of `data-processing.tf`.
+  - Then, for `ACCESS_DENIED`, confirm that the role's policy allows the bucket, the Glue table, and, if the bucket is encrypted, the KMS key. The key policy must include the role.
+  - Finally, run `terraform apply` for `federated-logs.tf` again to restore the role, trust policy, and tags.
+
+### The queue backlog keeps growing [#queue-backlog]
+
+**Problem**: Files arrive faster than the application commits them, or it isn't committing at all.
+
+**Symptoms**:
+
+* **Queue Depth — Visible Messages** or **Oldest Message Age** keeps rising.
+* The dead-letter queue is empty.
+
+**Solution**:
+
+1. Confirm that the application is running, as described in [Files land in S3, but the Flink application isn't running](#flink-not-running).
+2. Confirm that **Failed batches** is zero, as described in [Commits fail](#commits-fail).
+3. If both are fine and **Iceberg Commit Duration (ms)** keeps rising, each commit is slow. [Contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) with your setup name and those charts.
+
+### The dead-letter queue has messages [#dlq-messages]
+
+**Problem**: Files failed to commit after `sqs_max_receive_count` deliveries, 3 by default, and moved to the dead-letter queue.
+
+**Symptoms**:
+
+* **DLQ - Approximate Visible Messages** is greater than zero.
+
+**Solution**:
+
+1. Read a few messages without removing them:
+
+   ```bash
+   aws sqs receive-message --queue-url <dlq_url> --max-number-of-messages 5 --visibility-timeout 0 --attribute-names All --message-attribute-names All
+   ```
+
+2. The queue serves the whole fleet, so confirm that `detail.setupId` in the message body is your setup before you act.
+3. Note the S3 key in the body, then find its error in the application's log group:
+
+   ```bash
+   aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"<s3-key>"'
+   ```
+
+4. Fix the cause, as described in [Commits fail](#commits-fail). If the error shows that the file itself is invalid, [contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) with the S3 key.
+5. Redrive the messages from the dead-letter queue to the source queue. Redriving is manual, and redriving before the fix sends the messages back. Messages older than 14 days, the default retention period, are deleted.
+
+## Write-ahead log issues [#wal-issues]
+
+These problems apply only when `fedLogsWal.enabled` is `true`. To find which one matches, run the query in [Monitor WAL health](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health).
+
+<Callout variant="important">
+Don't delete, drain, roll out, or scale in gateway pods while **Pending segments** or **Quarantined segments** is above 0. The WAL volume is deleted with its pod, so any records on it that haven't reached S3 are lost, even though the gateway already accepted them. Fix the cause first and wait for the backlog to reach 0.
+</Callout>
+
+### Gateway pods stay `Pending` after you enable WAL [#wal-pods-pending]
+
+**Problem**: Each pod's WAL volume (PVC) can't be created.
+
+**Symptoms**:
+
+* After you enable WAL, gateway pods don't start and stay in `Pending`.
+
+**Solution**:
+
+1. Check the volume, the StorageClass, and the EBS CSI driver:
+
+   ```bash
+   kubectl get pvc -n <namespace> | grep wal-data
+   kubectl get sc gp3-pcg-wal
+   kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+   kubectl -n kube-system logs -l app=ebs-csi-controller -c ebs-plugin --tail=100 | grep -iE "accessdenied|assumerolewithwebidentity"
+   ```
+
+2. Match the result:
+
+   * **StorageClass not found:** create `gp3-pcg-wal`. Refer to [Set up storage prerequisites](/docs/logs/federated-logs/write-ahead-log#storage-prereqs).
+   * **No EBS CSI driver pods:** install the `aws-ebs-csi-driver` add-on.
+   * **`AccessDenied` or `AssumeRoleWithWebIdentity` errors:** the IAM role for `kube-system:ebs-csi-controller-sa` is wrong. Check its trust policy (OIDC ID, `sub`, `aud`) and that `AmazonEBSCSIDriverPolicy` is attached.
+
+3. Ignore the `Retrieving IMDS metadata failed … context deadline exceeded` log line. It's harmless.
+
+### WAL is enabled but not active [#wal-not-active]
+
+**Problem**: The gateway couldn't open the WAL, so it fell back to the in-memory buffer. Logs still flow, but they aren't protected against crashes.
+
+**Symptoms**:
+
+* You set `fedLogsWal.enabled: true`, but the gateway logs don't show `✓ WAL ingest path ACTIVE`.
+* `wal_degraded` is 1.
+
+**Solution**:
+
+1. Match your install:
+
+   * **Installed without Flux, and there's no `wal-data` mount or PVC:** The config was updated but the Helm upgrade wasn't run. Run `helm upgrade` with WAL enabled. Refer to the **Without Flux** tab in [Enable WAL](/docs/logs/federated-logs/write-ahead-log#enable).
+   * **Installed without Flux, and the volume was removed while the config still has `enabled: true`:** Set `fedLogsWal.enabled: false`, or add the volume back.
+   * **Mount present and PVC `Bound`, but still degraded:** Check whether `fedLogsWal.dir` matches the mount path, `/var/wal`. If it does, [contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) with the gateway pod logs.
+
+2. To confirm the fix, rerun [Validate WAL is running](/docs/logs/federated-logs/write-ahead-log#validate-enable) and check that `wal_degraded` is 0 on every pod.
+
+### Log forwarders get HTTP 503 or gRPC UNAVAILABLE [#wal-503]
+
+**Problem**: The WAL volume reached `disk_high_watermark`, 0.85 by default, so the gateway refuses new records until it uploads what's on disk. The refusal is retryable. The forwarder keeps the records in its own buffer and retries, so nothing is lost unless the forwarder runs out of buffer or retries. All partitions on a gateway pod share one WAL volume, so the watermark applies to their combined usage.
+
+**Symptoms**:
+
+* Your log forwarders report HTTP 503 or gRPC `UNAVAILABLE` from the gateway.
+* **Disk used %** is near `disk_high_watermark`.
+
+**Solution**:
+
+- If **Oldest pending** keeps growing, uploads to S3 are the bottleneck. Fix that first, as described in [Logs reach S3 late, and the WAL backlog keeps growing](#wal-backlog).
+- If uploads keep up but the disk still fills during bursts, the volume is too small for your peak volume. Increase `fedLogsWal.size`, adjust `disk_high_watermark`, or scale out gateway replicas.
+
+### Logs reach S3 late, and the WAL backlog keeps growing [#wal-backlog]
+
+**Problem**: The gateway accepts records but can't upload them to S3 fast enough.
+
+**Symptoms**:
+
+* **Pending segments** and **Oldest pending** keep growing.
+* New files arrive in S3 late or not at all.
+
+**Solution**:
+
+1. Check the gateway logs for S3 errors:
+
+   ```bash
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "accessdenied|putobject|throttl|slowdown|timeout"
+   ```
+
+   * **Access denied:** The gateway's IAM role or bucket policy changed.
+   * **Timeouts or DNS errors:** Check your VPC endpoint for S3 and the cluster's network path to S3.
+   * **Throttling (`SlowDown`):** S3 is rate-limiting requests to your prefix. [Contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) for tuning guidance.
+
+2. If there are no S3 errors, check the gateway pod CPU. If it's high, scale out gateway replicas.
+
+<Callout variant="important">
+Don't restart gateway pods to clear the backlog. A restart deletes the WAL volume, and the backlog with it.
+</Callout>
+
+
+### Logs are missing after a pod restart, rollout, scale-in, or node loss [#wal-logs-missing]
+
+**Problem**: WAL protects records against process and container crashes, not against losing the pod. When a pod shuts down, the gateway uploads its WAL to S3 within the termination grace period. Records still on disk when the pod exits are lost with its volume. For details, refer to the durability boundary in [Write-Ahead Log for Federated Logs](/docs/logs/federated-logs/write-ahead-log).
+
+**Symptoms**:
+
+* Logs from a time window are missing, and the gap lines up with gateway pods being replaced.
+* **Undrained at shutdown** is greater than 0. It counts segments, not records.
+
+**Solution**:
+
+Find out what replaced the pod, then act on the cause:
+
+<table>
+  <thead>
+    <tr>
+      <th>Cause</th>
+      <th>Action</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Shutdown upload took about as long as the grace period</td>
+      <td>Increase the pod's termination grace period above the observed shutdown upload time</td>
+    </tr>
+    <tr>
+      <td>S3 was unreachable during shutdown</td>
+      <td>Fix S3 access, as described in [Logs reach S3 late, and the WAL backlog keeps growing](#wal-backlog). Set `drain_no_progress_timeout` so a stuck pod is released quickly instead of holding for the whole grace period.</td>
+    </tr>
+    <tr>
+      <td>Rollout or scale-in while a backlog existed</td>
+      <td>Wait for **Pending segments** to reach 0 before rolling out or scaling in</td>
+    </tr>
+    <tr>
+      <td>Node failure or forced pod delete</td>
+      <td>No action. This is expected, because WAL doesn't protect against losing the pod.</td>
+    </tr>
+  </tbody>
+</table>
+
+### Quarantined segments are greater than 0 [#wal-quarantined]
+
+**Problem**: The gateway stopped retrying the upload for some segments. Their records are still on the pod's WAL volume, but they won't reach S3 and are lost when the pod is deleted.
+
+**Symptoms**:
+
+* **Quarantined segments** is greater than 0 on one or more pods.
+
+**Solution**:
+
+1. Don't delete or restart the pod.
+2. [Contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket). Include the pod name, the time quarantine began, gateway pod logs from around that time, and the output of the query in [Monitor WAL health](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health).
+
+## Information to gather for support [#support-information]
+
+If a solution here doesn't resolve your issue, [contact New Relic support](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket). To help them diagnose it, include the following:
+
+
+* Your **setup name**, **AWS region**, and the **partition** you're querying.
+* Your Terraform code for `data-processing.tf` and `federated-logs.tf`.
+* Your gateway setup details: whether Agent Control runs with Flux or without it (fluxless), your fleet details, and your load balancer.
+* Your cluster details.
+* The deployed gateway configuration, including your setup routing and partition rules.
+* The agent details and agent configuration of your log sources.
+* The gateway pod logs. To send them to New Relic, use the infrastructure agent.
+* The Flink job logs. They're in CloudWatch, so integrate CloudWatch observability to collect them.
+* A screenshot of the [Federated Logs dashboard](/docs/logs/federated-logs/monitor-setup-health#health) for the affected time window. Make sure `enable_dashboard` is `true` in `federated-logs.tf`.
+* Whether data is present in your S3 bucket, and your S3 partition file structure.
+* For commit problems, the output of the queries in [Commits fail](#commits-fail) for the affected time window.
+* If you've [enabled WAL](/docs/logs/federated-logs/write-ahead-log#enable), include the output of the query from [Monitor WAL health](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health) for the affected time window.
