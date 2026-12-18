@@ -45,6 +45,6 @@ Go to  **Administration > Feature Control** and open the **Dashboards** feature:
 
 ![The Dashboards feature in Feature Control, with the Dashboard and Chart Snapshot Export and Enforce password authorization for public dashboards options.](/images/fcm-dashboards-feature.webp "The Dashboards feature in Feature Control, with both options.")
 
-<figcaption>In <strong>Administration &gt; Feature Control</strong>, open the <strong>Dashboards</strong> feature to set both options for each account.</figcaption>
+<figcaption>In <strong>Administration > Feature Control</strong>, open the <strong>Dashboards</strong> feature to set both options for each account.</figcaption>
 
 [**Learn more**](https://docs.newrelic.com/docs/accounts/accounts-billing/new-relic-one-user-management/feature-control-manager/) about Feature Control Manager.
