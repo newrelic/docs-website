@@ -3,7 +3,7 @@ import PropTypes from 'prop-types';
 import { ClassNames, css } from '@emotion/react';
 import { Surface, Icon, Link } from '@newrelic/gatsby-theme-newrelic';
 
-const TileIcon = ({ className, icon }) => {
+const TileIcon = ({ className, icon, insideLink }) => {
   if (typeof icon === 'string') {
     return (
       <Icon
@@ -18,7 +18,8 @@ const TileIcon = ({ className, icon }) => {
     );
   }
 
-  if (isValidElement(icon) && icon.props?.mdxType === 'img') {
+  // an `icon={<img … />}` element from MDX, rendered through MDXContainer's `img`
+  if (isValidElement(icon)) {
     return (
       <span
         className={className}
@@ -29,6 +30,9 @@ const TileIcon = ({ className, icon }) => {
         <ClassNames>
           {({ css }) =>
             cloneElement(icon, {
+              // MDXContainer's img otherwise wraps it in a link to the image,
+              // and a link can't be inside the tile's link
+              insideLink,
               className: css`
                 width: 2rem;
                 height: auto;
@@ -46,6 +50,7 @@ const TileIcon = ({ className, icon }) => {
 
 TileIcon.propTypes = {
   className: PropTypes.string,
+  insideLink: PropTypes.bool,
   icon: PropTypes.oneOfType([PropTypes.string, PropTypes.element]),
 };
 
@@ -78,6 +83,7 @@ const TechTile = ({ name, icon, to }) => (
   >
     <TileIcon
       icon={icon}
+      insideLink={Boolean(to)}
       css={css`
         margin-bottom: 0;
         img {

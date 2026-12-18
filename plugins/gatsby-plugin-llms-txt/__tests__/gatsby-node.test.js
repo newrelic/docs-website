@@ -369,6 +369,28 @@ test('still renders Callout as a blockquote with its variant', () => {
   expect(markdown).toContain('This is important.');
 });
 
+test('renders JSX <strong> as markdown bold', () => {
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'paragraph',
+        children: [
+          {
+            type: 'mdxSpanElement',
+            name: 'strong',
+            attributes: [],
+            children: [{ type: 'text', value: 'Changed:' }],
+          },
+          { type: 'text', value: 'Upgrade' },
+        ],
+      },
+    ],
+  });
+
+  expect(markdown).toContain('**Changed:**Upgrade');
+});
+
 test('renders a Callout\'s label as a real heading, not bold text', () => {
   const markdown = mdxToCleanMarkdown(fixture());
 

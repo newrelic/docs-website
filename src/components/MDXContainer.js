@@ -9,6 +9,7 @@ import {
   Side,
 } from '@newrelic/gatsby-theme-newrelic';
 import { css } from '@emotion/react';
+import { useMDXComponents } from '@mdx-js/react';
 import cx from 'classnames';
 
 import { DocTile, DocTiles } from './DocTile';
@@ -16,7 +17,7 @@ import DeveloperIcons from './DeveloperIcons';
 import EolPage from './EolPage';
 import FunctionDefinition from './FunctionDefinition';
 import HeaderLink from './HeaderLink';
-import LandingPageHero from './LandingPageHero';
+import LandingPageHero, { HeroContent } from './LandingPageHero';
 import LandingPageTile from './LandingPageTile';
 import LandingPageTileGrid from './LandingPageTileGrid';
 import InlineSignup from './InlineSignup';
@@ -29,11 +30,27 @@ import MDXTechTileGrid from './MDXTechTileGrid';
 import OptionReference from './OptionReference';
 import OtelConfig from './OtelConfig';
 import PropTypes from 'prop-types';
-import React from 'react';
+import React, { useMemo } from 'react';
 import TechTile from './TechTile';
 import UserJourneyControls from './UserJourneyControls';
 import WhatsNextTile from './WhatsNextTile';
 import TypeDefReference from './TypeDefReference';
+
+// Images open full size in a new tab, except a TechTile icon (insideLink),
+// which is already inside the tile's link: links can't nest.
+const ImageLink = ({ insideLink, src, children }) =>
+  insideLink ? (
+    <span style={{ display: 'inline-block' }}>{children}</span>
+  ) : (
+    <a
+      href={src}
+      target="_blank"
+      rel="noreferrer"
+      style={{ display: 'inline-block' }}
+    >
+      {children}
+    </a>
+  );
 
 const defaultComponents = {
   a: (props) => <MDXLink {...props} displayExternalIcon />,
@@ -61,12 +78,7 @@ const defaultComponents = {
           margin: '1em 0',
         }}
       >
-        <a
-          href={props.src}
-          target="_blank"
-          rel="noreferrer"
-          style={{ display: 'inline-block' }}
-        >
+        <ImageLink insideLink={props.insideLink} src={props.src}>
           <img
             width={props.width ? props.width : 'auto'}
             src={props.src}
@@ -88,7 +100,7 @@ const defaultComponents = {
             }
             loading="lazy"
           />
-        </a>
+        </ImageLink>
       </span>
     ),
   // Replaces animated GIFs. Behavior attributes (autoPlay, loop, playsInline)
@@ -128,7 +140,7 @@ const defaultComponents = {
   ),
   FunctionDefinition,
   HeaderLink,
-  HeroContent: ({ children }) => <>{children}</>,
+  HeroContent,
   LandingPageHero,
   LandingPageTile,
   LandingPageTileGrid,
@@ -158,17 +170,59 @@ const defaultComponents = {
   OtelConfig,
 };
 
+// Runs `Mdx.compiledBody` (gatsby/mdx-fields.js), like MDX 1's MDXRenderer and
+// @mdx-js/mdx's `runSync`, without shipping the MDX compiler. The body reads
+// React (classic JSX runtime) and the components hook from its argument.
+const MDXBody = ({ body }) => {
+  const { default: Content } = useMemo(
+    // eslint-disable-next-line no-new-func
+    () => new Function(body)({ default: React, useMDXComponents }),
+    [body]
+  );
+
+  return <Content />;
+};
+
+MDXBody.propTypes = {
+  body: PropTypes.string.isRequired,
+};
+
+// Markup MDX 1 rendered inside a <p> (invalid, so React 17 patched it in the
+// browser): it now renders valid, styled as it looked then
+// (remark-plugins/lift-blocks.js, unwrap-jsx-lines.js).
+const mdx1Markup = css`
+  [data-mdx1-p] {
+    margin-top: 0;
+    margin-bottom: var(--paragraph-spacing);
+    line-height: 1.969rem;
+
+    &:last-child {
+      margin-bottom: 0;
+    }
+  }
+
+  [data-mdx1-inline-items] > li {
+    margin: 0;
+
+    &::marker {
+      color: inherit;
+    }
+  }
+`;
+
 const MDXContainer = ({ body, children, components }) => {
   return (
-    <MarkdownContainer>
-      <MDX body={body} components={{ ...defaultComponents, ...components }} />
+    <MarkdownContainer css={mdx1Markup}>
+      <MDX components={{ ...defaultComponents, ...components }}>
+        {body && <MDXBody body={body} />}
+      </MDX>
       {children}
     </MarkdownContainer>
   );
 };
 
 MDXContainer.propTypes = {
-  body: PropTypes.node,
+  body: PropTypes.string,
   components: PropTypes.object,
   children: PropTypes.node,
 };

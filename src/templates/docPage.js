@@ -25,7 +25,7 @@ import FeedbackModal from '../components/FeedbackModal';
 
 /**
  * Some `title`s from the `tableOfContents` field are
- * formatted like "NRQL query examples #examples".
+ * formatted like "NRQL query examples [#examples]".
  * This function splits the title and the hash into a tuple.
  * Not all titles include a hash.
  * For those, a tuple of [string, undefined] is returned.
@@ -33,7 +33,7 @@ import FeedbackModal from '../components/FeedbackModal';
  * @returns [string, string | undefined]
  */
 const splitTOCTitle = (title = '') => {
-  const chunks = title.split(' ');
+  const chunks = title.replace(/\s*\[(#[^\]]+)\]$/, ' $1').split(' ');
   const titleText = takeWhile(chunks, (word) => !word.startsWith('#'));
   const slug = chunks.find((word) => word.startsWith('#'));
 
@@ -45,7 +45,7 @@ const BasicDoc = ({ data, location, pageContext }) => {
   const {
     frontmatter,
     tableOfContents,
-    body,
+    compiledBody,
     fields: { fileRelativePath },
   } = mdx;
   const { disableSwiftype } = pageContext;
@@ -121,7 +121,7 @@ const BasicDoc = ({ data, location, pageContext }) => {
   const [sidebar] = useMainLayoutContext();
   const [showFeedbackModal, setShowFeedbackModal] = useState(true);
   const mobileBreakpoint = '450px';
-  const isMobileScreen = useMedia(`(max-width: ${mobileBreakpoint})`);
+  const isMobileScreen = useMedia(`(max-width: ${mobileBreakpoint})`, false);
 
   return (
     <ErrorBoundary eventName="doc">
@@ -172,7 +172,7 @@ const BasicDoc = ({ data, location, pageContext }) => {
 
         <LoggedInProvider>
           <Layout.Content>
-            <MDXContainer body={body} />
+            <MDXContainer body={compiledBody} />
             {showFeedbackModal && !isMobileScreen && (
               <FeedbackModal onClose={() => setShowFeedbackModal(false)} />
             )}{' '}
@@ -252,7 +252,7 @@ BasicDoc.propTypes = {
 export const pageQuery = graphql`
   query($slug: String!) {
     mdx(fields: { slug: { eq: $slug } }) {
-      body
+      compiledBody
       tableOfContents
       frontmatter {
         title
@@ -264,7 +264,6 @@ export const pageQuery = graphql`
       fields {
         fileRelativePath
       }
-      ...TableOfContents_page
     }
   }
 `;

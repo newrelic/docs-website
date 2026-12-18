@@ -5,7 +5,7 @@ import TileSelect from './TileSelect';
 import MDXContainer from './MDXContainer';
 
 const AppInfoConfig = ({ selectOptions, mdx, onChange, showGuided }) => {
-  const { body } = mdx;
+  const { compiledBody: body } = mdx;
 
   return (
     <div>

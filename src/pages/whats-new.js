@@ -146,10 +146,10 @@ WhatsNew.propTypes = {
 export const pageQuery = graphql`
   query {
     allMarkdownRemark(
-      sort: {
-        fields: [frontmatter___releaseDate, frontmatter___title]
-        order: [DESC, ASC]
-      }
+      sort: [
+        { frontmatter: { releaseDate: DESC } }
+        { frontmatter: { title: ASC } }
+      ]
       filter: { fields: { slug: { regex: "/whats-new/" } } }
     ) {
       edges {

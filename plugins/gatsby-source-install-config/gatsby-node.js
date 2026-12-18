@@ -1,57 +1,61 @@
 const { pick } = require('lodash');
 
-exports.sourceNodes = ({
+// Created as each ConfigYaml node is: in sourceNodes, ConfigYaml nodes may not
+// be transformed yet (the BUILD_LANG=jp Gatsby 5 build had no install pages).
+exports.onCreateNode = ({
+  node: configYamlNode,
   actions,
   createNodeId,
   createContentDigest,
-  getNodesByType,
 }) => {
-  const { createNode } = actions;
+  if (configYamlNode.internal.type !== 'ConfigYaml') {
+    return;
+  }
 
-  const configYamlNodes = getNodesByType('ConfigYaml');
+  const { createNode, createParentChildLink } = actions;
+  const {
+    introFilePath,
+    whatsNextFilePath,
+    agentConfigFilePath,
+    steps,
+    agentName,
+    redirects,
+  } = configYamlNode;
 
-  configYamlNodes.forEach((configYamlNode) => {
-    const {
-      introFilePath,
-      whatsNextFilePath,
-      agentConfigFilePath,
-      steps,
-      agentName,
-      redirects,
-    } = configYamlNode;
+  const data = {
+    intro: {
+      filePath: introFilePath,
+    },
+    steps,
+    redirects,
+    agentConfigFile: {
+      filePath: agentConfigFilePath,
+    },
+    whatsNext: {
+      filePath: whatsNextFilePath,
+    },
+    ...pick(configYamlNode, [
+      'title',
+      'agentName',
+      'agentType',
+      'appInfo',
+      'metaDescription',
+    ]),
+  };
 
-    const data = {
-      intro: {
-        filePath: introFilePath,
-      },
-      steps,
-      redirects,
-      agentConfigFile: {
-        filePath: agentConfigFilePath,
-      },
-      whatsNext: {
-        filePath: whatsNextFilePath,
-      },
-      ...pick(configYamlNode, [
-        'title',
-        'agentName',
-        'agentType',
-        'appInfo',
-        'metaDescription',
-      ]),
-    };
+  const installConfigNode = {
+    id: createNodeId(`InstallConfig-${agentName}`),
+    parent: configYamlNode.id,
+    children: [],
+    internal: {
+      type: 'InstallConfig',
+      contentDigest: createContentDigest(data),
+    },
+    ...data,
+  };
 
-    createNode({
-      id: createNodeId(`InstallConfig-${agentName}`),
-      parent: null,
-      children: [],
-      internal: {
-        type: 'InstallConfig',
-        contentDigest: createContentDigest(data),
-      },
-      ...data,
-    });
-  });
+  createNode(installConfigNode);
+  createParentChildLink({ parent: configYamlNode, child: installConfigNode });
 };
 
 exports.createSchemaCustomization = ({ actions }) => {
@@ -142,8 +146,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/src/install/${source.agentName.toLowerCase()}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/src/install/${source.agentName.toLowerCase()}/`,
+                  },
                 },
               },
             },
@@ -187,8 +193,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/${filePath}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/${filePath}/`,
+                  },
                 },
               },
             },
@@ -204,8 +212,10 @@ exports.createResolvers = ({ createResolvers }) => {
             type: 'Mdx',
             query: {
               filter: {
-                fileAbsolutePath: {
-                  regex: `/${filePath}/`,
+                internal: {
+                  contentFilePath: {
+                    regex: `/${filePath}/`,
+                  },
                 },
               },
             },
@@ -234,4 +244,4 @@ const mapStepToMdx = (step, files) => {
 };
 
 const findMdxFile = (filePath, files) =>
-  files.find(({ fileAbsolutePath }) => fileAbsolutePath.includes(filePath));
+  files.find(({ internal }) => internal.contentFilePath.includes(filePath));

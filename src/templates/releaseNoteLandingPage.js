@@ -150,13 +150,16 @@ const ReleaseNoteLandingPage = ({ data, pageContext, location }) => {
                   >
                     {getTitle(post.frontmatter)}
                   </Link>
-                  <p
+                  {/* a div: MDXContainer renders a div, which can't be in a <p> */}
+                  <div
                     css={css`
                       margin-bottom: 0;
+                      /* the global <p> line height this <p> gave the notes in Gatsby 4 */
+                      line-height: 1.969rem;
                     `}
                   >
-                    <MDXContainer body={post.body} />
-                  </p>
+                    <MDXContainer body={post.compiledBody} />
+                  </div>
                 </div>
               </Timeline.Item>
             );
@@ -241,10 +244,10 @@ export const pageQuery = graphql`
       filter: {
         frontmatter: { subject: { eq: $subject }, releaseDate: { ne: null } }
       }
-      sort: {
-        fields: [frontmatter___releaseDate, frontmatter___version]
-        order: [DESC, DESC]
-      }
+      sort: [
+        { frontmatter: { releaseDate: DESC } }
+        { frontmatter: { version: DESC } }
+      ]
       limit: $limit
       skip: $skip
     ) {
@@ -258,7 +261,7 @@ export const pageQuery = graphql`
           version
           releaseDate(formatString: "MMMM D, YYYY")
         }
-        body
+        compiledBody
       }
     }
     mdx(fields: { slug: { eq: $slug } }) {

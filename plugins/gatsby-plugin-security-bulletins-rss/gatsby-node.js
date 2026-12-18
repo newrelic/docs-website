@@ -26,7 +26,7 @@ const securityBulletinsQuery = async (graphql) => {
         }
       }
       securityBulletinFileNodes: allMdx(
-        filter: {fileAbsolutePath: {regex: "/src/content/docs/security/.*/security-bulletins/.*(?<!index).mdx/"}}
+        filter: {internal: {contentFilePath: {regex: "/src/content/docs/security/.*/security-bulletins/.*(?<!index).mdx/"}}}
       ) {
         nodes {
           frontmatter {
@@ -34,7 +34,9 @@ const securityBulletinsQuery = async (graphql) => {
             metaDescription
             releaseDate
           }
-          slug
+          fields {
+            slug
+          }
           mdxAST
         }
       }
@@ -59,7 +61,11 @@ const securityBulletinsQuery = async (graphql) => {
 };
 
 const getFeedItem = (node, siteMetadata, imageHashMap) => {
-  const { frontmatter, slug, mdxAST } = node;
+  const {
+    frontmatter,
+    fields: { slug },
+    mdxAST,
+  } = node;
   const { title, metaDescription, releaseDate } = frontmatter;
 
   const transformedAST = htmlGenerator.runSync(mdxAST);
@@ -98,7 +104,7 @@ const generateFeed = (
   imageHashMap
 ) => {
   const title = `New Relic security bulletins`;
-  const inferredBulletinsPath = bulletinNodes.nodes[0].slug
+  const inferredBulletinsPath = bulletinNodes.nodes[0].fields.slug
     .split('/')
     .slice(0, -1)
     .join('/');

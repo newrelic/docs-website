@@ -68,13 +68,16 @@ const LandingPageTile = ({ children, title, icon, href }) => (
     >
       {title}
     </h3>
-    <p
+    {/* a div: MDX children are paragraphs, which can't be in a <p>. The
+        line-height is the global <p> style. */}
+    <div
       css={css`
+        line-height: 1.969rem;
         margin-bottom: 0 !important;
       `}
     >
       {children}
-    </p>
+    </div>
   </Surface>
 );
 

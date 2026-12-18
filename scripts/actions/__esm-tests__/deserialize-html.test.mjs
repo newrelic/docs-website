@@ -9,7 +9,30 @@ import { test } from 'uvu';
 import serializeMDX from '../serialize-mdx.mjs';
 
 // the MDX compiler the site builds with
-const { sync: compileMDX } = createRequire(import.meta.url)('@mdx-js/mdx');
+const require = createRequire(import.meta.url);
+const { compileMDX, splitFrontmatter } = require('../../utils/compile-mdx');
+const { evaluateSync } = require('@mdx-js/mdx');
+const React = require('react');
+const runtime = require('react/jsx-runtime');
+const { renderToStaticMarkup } = require('react-dom/server');
+const { remarkPlugins } = require('../../../gatsby/mdx-options');
+
+// HTML of deserialized MDX as the site renders it (MDX 2, site remark plugins)
+const render = (mdx) => {
+  const { default: Content } = evaluateSync(splitFrontmatter(mdx).content, {
+    ...runtime,
+    remarkPlugins,
+  });
+
+  return renderToStaticMarkup(
+    React.createElement(Content, {
+      components: {
+        DNT: ({ children }) => children,
+        InlineCode: (props) => React.createElement('code', props),
+      },
+    })
+  );
+};
 
 const deserializeHTML = await esmock('../deserialize-html.mjs', {
   '../configuration.js': {
@@ -147,9 +170,7 @@ All about that API
 
 test('deserializes InlineCode components', async () => {
   const input = `
-<InlineCode>
-agent.send_custom_event
-</InlineCode>
+<InlineCode>agent.send\\_custom\\_event</InlineCode>
   `;
 
   const mdx = await deserializeHTML(await serializeMDX(input));
@@ -444,6 +465,90 @@ body
   const mdx = await deserializeHTML(await serializeMDX(input));
 
   expect(mdx).toEqual(input.trim());
+});
+
+// MDX 2 compatibility of translated output: real cases from the Gatsby 5
+// migration (CJK punctuation and spaces the vendor adds next to bold, inline
+// code split over lines, comments inside DNT)
+test('writes bold that ends in CJK punctuation as <strong>', async () => {
+  const html = (
+    await serializeMDX('* **Effective retention:** This is the period.')
+  )
+    .replace('Effective retention:', '有効な保持期間：')
+    .replace(' This is the period.', 'これは期間です。');
+
+  const output = await deserializeHTML(html);
+
+  expect(output).toContain('<strong>有効な保持期間：</strong>これは期間です。');
+  expect(() => compileMDX(output)).not.toThrow();
+  expect(render(output)).toContain('<strong>有効な保持期間：</strong>これは');
+});
+
+test('moves a space the vendor puts inside bold out of it', async () => {
+  const html = (await serializeMDX('Go to **Alerts** to see them.')).replace(
+    'Alerts</strong> to see them.',
+    'Alertas </strong>para verlas.'
+  );
+
+  const output = await deserializeHTML(html);
+
+  expect(output).toContain('**Alertas** para verlas.');
+  expect(() => compileMDX(output)).not.toThrow();
+  expect(render(output)).toContain('<strong>Alertas</strong> para verlas.');
+});
+
+test('keeps <InlineCode> on one line', async () => {
+  const input = `
+- If the service is inactive, start it: <InlineCode>sudo systemctl start otelcol-contrib</InlineCode>
+  `;
+  const html = (await serializeMDX(input)).replace(
+    'If the service is inactive, start it:',
+    'Si el servicio está inactivo, inícielo:'
+  );
+
+  const output = await deserializeHTML(html);
+
+  expect(output).toContain(
+    '<InlineCode>sudo systemctl start otelcol-contrib</InlineCode>'
+  );
+  expect(() => compileMDX(output)).not.toThrow();
+  expect(render(output)).toContain(
+    'inícielo: <code>sudo systemctl start otelcol-contrib</code>'
+  );
+});
+
+test('keeps a comment inside <DNT> a comment', async () => {
+  const input = `
+Some text.
+
+<DNT>
+{/* <img
+  title="The postmortem timeline"
+  src="/images/accounts_screenshot-full_postmortem-1.webp"
+/> */}
+</DNT>
+  `;
+
+  const output = await deserializeHTML(await serializeMDX(input));
+
+  expect(output).toContain('{/* <img');
+  expect(output).not.toContain('<DNT>/*');
+  expect(() => compileMDX(output)).not.toThrow();
+  expect(render(output)).not.toContain('/*');
+});
+
+test('keeps a JSX <p> with only inline content on one line', async () => {
+  const input = `
+<p><strong>How to check</strong></p>
+\`\`\`bash
+ls
+\`\`\`
+  `;
+
+  const output = await deserializeHTML(await serializeMDX(input));
+
+  expect(output).toContain('<p><strong>How to check</strong></p>');
+  expect(render(output)).toContain('<p><strong>How to check</strong></p>');
 });
 
 test.run();

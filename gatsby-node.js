@@ -4,11 +4,7 @@ const LOCALE_SITEMAP_PATHS_FILE = require('./gatsby/utils/locale-sitemap-paths')
 const { prop } = require('./scripts/utils/functional.js');
 const { createFilePath } = require('gatsby-source-filesystem');
 const createSingleNav = require('./scripts/createSingleNav');
-const generateTOC = require('mdast-util-toc');
-// are needed for our tableOfContents override
-const genMDX = require('gatsby-plugin-mdx/utils/gen-mdx.js');
-const defaultOptions = require('gatsby-plugin-mdx/utils/default-options.js');
-const getTableOfContents = require('gatsby-plugin-mdx/utils/get-table-of-content.js');
+const mdxFields = require('./gatsby/mdx-fields');
 
 const TEMPLATE_DIR = 'src/templates/';
 const TRAILING_SLASH = /\/$/;
@@ -34,6 +30,14 @@ exports.onCreateWebpackConfig = ({ actions }) => {
       },
       alias: {
         images: path.resolve(__dirname, 'static/images/'),
+        // react-live's buble loads Unicode tables with a dynamic require, so
+        // webpack bundled every table of both copies (buble's 9.x and the
+        // hoisted 10.x Babel uses): ~230 KB more than Gatsby 4. Bundle buble's.
+        'regenerate-unicode-properties': path.dirname(
+          require.resolve('regenerate-unicode-properties/package.json', {
+            paths: [path.dirname(require.resolve('buble/package.json'))],
+          })
+        ),
       },
     },
   });
@@ -76,7 +80,9 @@ exports.createPages = async ({ actions, graphql, reporter }) => {
         }
       }
 
-      allMdx(filter: { fileAbsolutePath: { regex: "/src/content/" } }) {
+      allMdx(
+        filter: { internal: { contentFilePath: { regex: "/src/content/" } } }
+      ) {
         edges {
           node {
             fields {
@@ -91,7 +97,9 @@ exports.createPages = async ({ actions, graphql, reporter }) => {
       }
 
       allI18nMdx: allMdx(
-        filter: { fileAbsolutePath: { regex: "/src/i18n/content/" } }
+        filter: {
+          internal: { contentFilePath: { regex: "/src/i18n/content/" } }
+        }
       ) {
         edges {
           node {
@@ -109,13 +117,15 @@ exports.createPages = async ({ actions, graphql, reporter }) => {
 
       releaseNotes: allMdx(
         filter: {
-          fileAbsolutePath: {
-            regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+          internal: {
+            contentFilePath: {
+              regex: "/src/content/docs/release-notes/.*(?<!index).mdx/"
+            }
           }
         }
-        sort: { fields: frontmatter___releaseDate, order: DESC }
+        sort: { frontmatter: { releaseDate: DESC } }
       ) {
-        group(limit: 1, field: frontmatter___subject) {
+        group(limit: 1, field: { frontmatter: { subject: SELECT } }) {
           fieldValue
           nodes {
             frontmatter {
@@ -130,7 +140,9 @@ exports.createPages = async ({ actions, graphql, reporter }) => {
       }
       landingPagesReleaseNotes: allMdx(
         filter: {
-          fileAbsolutePath: { regex: "/docs/release-notes/.*/index.mdx$/" }
+          internal: {
+            contentFilePath: { regex: "/docs/release-notes/.*/index.mdx$/" }
+          }
         }
       ) {
         nodes {
@@ -222,20 +234,8 @@ exports.createPages = async ({ actions, graphql, reporter }) => {
   );
 };
 
-exports.createSchemaCustomization = (
-  {
-    getNode,
-    getNodes,
-    pathPrefix,
-    reporter,
-    cache,
-    actions,
-    schema,
-    store,
-    ...helpers
-  },
-  pluginOptions
-) => {
+exports.createSchemaCustomization = (helpers) => {
+  const { actions, schema } = helpers;
   const { createTypes } = actions;
 
   const typeDefs = `
@@ -255,8 +255,15 @@ exports.createSchemaCustomization = (
   type Mdx implements Node {
     frontmatter: Frontmatter
   }
+  # Queried fields some builds have no data for (scoped BUILD_FOLDERS builds,
+  # no src/announcements files), so Gatsby can't infer them: startDate/endDate
+  # (theme AnnouncementBanner sort), type (llms-txt)
   type Frontmatter {
+    type: String
     isFeatured: Boolean
+    hideTOC: Boolean
+    startDate: Date @dateformat(formatString: "YYYY-MM-DD")
+    endDate: Date @dateformat(formatString: "YYYY-MM-DD")
     translationType: String
     eolDate: String
     downloadLink: String
@@ -267,64 +274,13 @@ exports.createSchemaCustomization = (
 
   `;
 
-  // this was taken from gatsby-plugin-mdx/gatsby/create-schema-customization.js
-  const options = defaultOptions(pluginOptions);
-
-  const pendingPromises = new WeakMap();
-  const processMDX = ({ node }) => {
-    let promise = pendingPromises.get(node);
-    if (!promise) {
-      promise = genMDX({
-        node,
-        options,
-        store,
-        pathPrefix,
-        getNode,
-        getNodes,
-        cache,
-        reporter,
-        actions,
-        schema,
-        ...helpers,
-      });
-      pendingPromises.set(node, promise);
-      promise.then(() => {
-        pendingPromises.delete(node);
-      });
-    }
-    return promise;
-  };
-
-  const tocExtension = schema.buildObjectType({
-    name: `Mdx`,
-    fields: {
-      tableOfContents: {
-        type: `JSON`,
-        args: {
-          maxDepth: {
-            type: `Int`,
-            default: 6,
-          },
-        },
-        async resolve(mdxNode, { maxDepth }) {
-          const { mdast } = await processMDX({ node: mdxNode });
-          const toc = generateTOC(mdast, {
-            maxDepth,
-
-            // override gatsby-plugin-mdx tableOfContents options
-            // to allow Step headers to show in PageTools
-            parents: [
-              (node) => node.type === 'mdxBlockElement' && node.name === 'Step',
-              'root',
-            ],
-          });
-
-          return getTableOfContents(toc.map, {});
-        },
-      },
-    },
-  });
-  createTypes([typeDefs, tocExtension]);
+  createTypes([
+    typeDefs,
+    schema.buildObjectType({
+      name: 'Mdx',
+      fields: mdxFields(helpers),
+    }),
+  ]);
 };
 
 exports.createResolvers = ({ createResolvers }) => {

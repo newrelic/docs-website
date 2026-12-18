@@ -1,5 +1,4 @@
 import handlers from './utils/handlers.mjs';
-import fencedCodeBlock from './utils/fencedCodeBlock.js';
 import { unified } from 'unified11';
 import toMDAST from 'remark-parse10';
 import frontmatter from 'remark-frontmatter5';
@@ -66,7 +65,6 @@ const processor = unified()
   .use(remarkMdx)
   .use(remarkGfm)
   .use(frontmatter, ['yaml'])
-  .use(fencedCodeBlock)
   .use(customHeadingIds)
   .use(remark2rehype, {
     handlers: {

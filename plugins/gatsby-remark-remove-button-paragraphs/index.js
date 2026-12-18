@@ -1,7 +1,7 @@
 const visit = require('unist-util-visit');
 
 const isButtonLike = (node) =>
-  node.type === 'mdxBlockElement' &&
+  node.type === 'mdxJsxFlowElement' &&
   ['Button', 'ButtonLink'].includes(node.name);
 
 module.exports = ({ markdownAST }) => {

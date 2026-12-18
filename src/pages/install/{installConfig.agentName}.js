@@ -137,7 +137,7 @@ const InstallPage = ({ data, location }) => {
     if (skip) {
       return null;
     }
-    const { frontmatter, body } = mdx;
+    const { frontmatter, compiledBody: body } = mdx;
     const { componentType } = frontmatter;
     if (componentType === 'agentConfig') {
       const { inputOptions, fileName } = frontmatter;
@@ -239,7 +239,7 @@ const InstallPage = ({ data, location }) => {
               margin-bottom: 2rem;
             `}
           >
-            <MDXContainer body={intro.mdx?.body} />
+            <MDXContainer body={intro.mdx?.compiledBody} />
           </div>
           <div>
             {isHydrated ? (
@@ -302,7 +302,7 @@ const InstallPage = ({ data, location }) => {
 
 export const pageQuery = graphql`
   fragment MDXInstallFragment on Mdx {
-    body
+    compiledBody
     frontmatter {
       componentType
       optionType

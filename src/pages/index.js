@@ -53,7 +53,7 @@ const HomePage = ({ data }) => {
   })();
 
   const mobileBreakpoint = '450px';
-  const isMobileScreen = useMedia(`(max-width: ${mobileBreakpoint})`);
+  const isMobileScreen = useMedia(`(max-width: ${mobileBreakpoint})`, false);
 
   return (
     <ErrorBoundary eventName="homepage">

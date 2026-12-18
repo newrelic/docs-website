@@ -46,14 +46,15 @@ exports.onPostBuild = async ({ graphql, store, reporter }) => {
         }
         allMdx(
           filter: {
-            fileAbsolutePath: {
-              regex: "/src/content/docs/((?!.*i18n).)*\\\\.mdx$/"
+            internal: {
+              contentFilePath: {
+                regex: "/src/content/docs/((?!.*i18n).)*\\\\.mdx$/"
+              }
             }
           }
         ) {
           nodes {
             id
-            slug
             mdxAST
             frontmatter {
               title
@@ -117,7 +118,7 @@ exports.onPostBuild = async ({ graphql, store, reporter }) => {
     // sources share the same processing loop below.
     const allNodes = [
       ...allMdx.nodes.map((node) => ({
-        slug: node.fields?.slug || node.slug,
+        slug: node.fields?.slug,
         title: node.frontmatter?.title,
         type: node.frontmatter?.type,
         ast: node.mdxAST,

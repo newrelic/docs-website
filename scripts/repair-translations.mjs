@@ -27,7 +27,7 @@ import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
 // only needed by --write; a missing install must not silently disable the check
-const mdx = require('@mdx-js/mdx');
+const { compileMDX } = require('./utils/compile-mdx');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const I18N = path.join(ROOT, 'src/i18n/content');
 const ENGLISH = path.join(ROOT, 'src/content');
@@ -286,7 +286,7 @@ export const repair = (text, englishText = '') => {
 
 const compiles = (text) => {
   try {
-    mdx.sync(text);
+    compileMDX(text);
     return true;
   } catch (e) {
     return false;

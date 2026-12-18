@@ -1,4 +1,5 @@
 const fs = require('fs');
+const adapter = require('gatsby-adapter-netlify').default;
 const path = require('path');
 const parse = require('rehype-parse');
 const unified = require('unified');
@@ -42,6 +43,9 @@ const ignoreI18nFolders = () => {
 };
 
 module.exports = {
+  // Netlify deploys go through Gatsby's adapter (image CDN: NETLIFY_IMAGE_CDN in
+  // netlify.toml); it also writes the _headers gatsby-plugin-netlify did
+  adapter: adapter(),
   trailingSlash: 'always',
   flags: {
     DEV_SSR: true,
@@ -60,7 +64,6 @@ module.exports = {
       'https://docs.newrelic.com/docs/style-guide/writing-guidelines/create-edit-content/',
   },
   plugins: [
-    `gatsby-plugin-netlify`,
     'gatsby-plugin-react-helmet',
     {
       resolve: `gatsby-source-filesystem`,
@@ -157,17 +160,7 @@ module.exports = {
     {
       resolve: 'gatsby-plugin-mdx',
       options: {
-        // Include our patch for handling indented code blocks to ensure the
-        // fence does not get rendered as part of the block. There is an open
-        // issue in the MDX project about this:
-        // https://github.com/mdx-js/mdx/issues/1283
-        //
-        // If this is addressed in MDX v2, we can safely remove this.
-        remarkPlugins: [require('remark-math')],
-        rehypePlugins: [
-          require('rehype-katex'),
-          [require('./rehype-plugins/gatsby-inline-images'), { spacing: '0.5rem' }],
-        ],
+        mdxOptions: require('./gatsby/mdx-options'),
         gatsbyRemarkPlugins: [
           {
             resolve: 'gatsby-remark-images',
@@ -208,11 +201,6 @@ module.exports = {
             options: {
               maxWidth: 1200,
             },
-          },
-          {
-            resolve: require.resolve(
-              './plugins/gatsby-remark-mdx-v2-fenced-code-blocks'
-            ),
           },
           {
             resolve: require.resolve(

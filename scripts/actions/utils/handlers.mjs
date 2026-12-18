@@ -9,6 +9,7 @@ import {
   serializeJSValue,
 } from './serialization-helpers.mjs';
 import {
+  PHRASING_TYPES,
   deserializeComponent,
   deserializeJSValue,
 } from './deserialization-helpers.mjs';
@@ -71,10 +72,12 @@ export default {
             type: 'Program',
             body: [],
             sourceType: 'module',
-            comments: [{
-              type: 'Block',
-              value: value.slice(2, -2), // Remove /* and */
-            }],
+            comments: [
+              {
+                type: 'Block',
+                value: value.slice(2, -2), // Remove /* and */
+              },
+            ],
           },
         },
       };
@@ -192,7 +195,10 @@ export default {
   DocTile: {
     deserialize: deserializeComponent,
     serialize: (state, node) =>
-      serializeComponent(state, node, { tagName: 'div', textAttributes: ['title'] }),
+      serializeComponent(state, node, {
+        tagName: 'div',
+        textAttributes: ['title'],
+      }),
   },
   DocTiles: {
     deserialize: deserializeComponent,
@@ -367,8 +373,11 @@ export default {
     serialize: serializeComponent,
   },
   InlineCode: {
+    // inline, so it stays on one line: MDX 2 can't close an inline tag that
+    // starts a line (`\n</InlineCode>`). In a JSX attribute it stays a block,
+    // where its text gets no markdown escapes (`\_`), which JSX would show.
     deserialize: (state, node) => ({
-      type: 'mdxJsxFlowElement',
+      type: state.inAttribute ? 'mdxJsxFlowElement' : 'mdxJsxTextElement',
       name: 'InlineCode',
       children: state.all(node),
     }),
@@ -559,7 +568,20 @@ export default {
       }),
   },
   p: {
-    deserialize: deserializeComponent,
+    // `<p>**Title**</p>`: inline content stays on the <p>'s line, as written.
+    // On a line of its own MDX 2 reads a lone `<strong>…</strong>` as a block
+    // (the build then gives it a <p> of its own inside the <strong>).
+    deserialize: (state, node, options, attributeProcessor) => {
+      const element = deserializeComponent(
+        state,
+        node,
+        { ...options, type: 'mdxJsxTextElement' },
+        attributeProcessor
+      );
+      return element.children.every((child) => PHRASING_TYPES.has(child.type))
+        ? u('paragraph', [element])
+        : deserializeComponent(state, node, options, attributeProcessor);
+    },
     serialize: (state, node) =>
       serializeComponent(state, node, {
         tagName: 'p',

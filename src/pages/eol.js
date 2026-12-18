@@ -181,10 +181,10 @@ Eol.propTypes = {
 export const pageQuery = graphql`
   query {
     queryByPublishDate: allMarkdownRemark(
-      sort: {
-        fields: [frontmatter___publishDate, frontmatter___title]
-        order: [DESC, ASC]
-      }
+      sort: [
+        { frontmatter: { publishDate: DESC } }
+        { frontmatter: { title: ASC } }
+      ]
       filter: { fields: { slug: { regex: "/^/eol/" } } }
     ) {
       edges {
@@ -203,10 +203,10 @@ export const pageQuery = graphql`
       }
     }
     queryByEOLDate: allMarkdownRemark(
-      sort: {
-        fields: [frontmatter___eolEffectiveDate, frontmatter___title]
-        order: [DESC, ASC]
-      }
+      sort: [
+        { frontmatter: { eolEffectiveDate: DESC } }
+        { frontmatter: { title: ASC } }
+      ]
       filter: { fields: { slug: { regex: "/^/eol/" } } }
     ) {
       edges {
