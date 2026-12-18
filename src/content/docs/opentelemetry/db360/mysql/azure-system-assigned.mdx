@@ -1,0 +1,366 @@
+---
+title: "Install & configure NRDOT for MySQL on Azure with a system-assigned managed identity"
+tags:
+  - OpenTelemetry
+  - NRDOT
+  - MySQL
+  - Linux
+  - Azure
+metaDescription: Set up MySQL monitoring with the NRDOT Collector on Linux for Azure Database for MySQL Flexible Server using a system-assigned managed identity, with no passwords in the configuration
+freshnessValidatedDate: 2026-12-03
+contentType: onboarding-install
+audience: [human, ai]
+surface: [cli]
+integration: MySQL-with-NRDOT
+flow:
+  prev: /docs/opentelemetry/db360/mysql/introduction
+  next: null
+---
+
+Monitor Azure Database for MySQL Flexible Server with metrics, top queries, and query samples, and send them to New Relic without storing a database password. The NRDOT Collector runs on an Azure Linux VM and authenticates to MySQL using the VM's system-assigned managed identity.
+
+This page covers the system-assigned managed identity. For the other option, see [user-assigned managed identity](/docs/opentelemetry/db360/mysql/azure-user-assigned).
+
+<Steps>
+
+<Step>
+
+## Prerequisites [#prerequisites]
+
+* A New Relic [Ingest - License key](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key). A user key doesn't work.
+* Network connectivity to the [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp) for your region.
+* An Azure Database for MySQL Flexible Server, version 8.0 or later, that the VM can reach on port `3306` through a firewall rule or private access. Keep `require_secure_transport` set to `ON`.
+* An Azure Linux VM with `sudo` access. System-assigned identity turned **On** for the VM (<DNT>**VM > Security > Identity > System assigned**</DNT>).
+* The `mysql-client`, `curl`, and `jq` packages installed on the VM (`sudo apt install -y mysql-client curl jq`). You use them to create the MySQL user and to verify the login.
+* The [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az`) on the VM, or access to Azure Cloud Shell. The Microsoft Entra administrator uses it to sign in when creating the MySQL user.
+* A user-assigned managed identity to attach to the MySQL **server**. MySQL uses it to look up users in Microsoft Entra ID. This is the server's identity, not the VM's. Create one in <DNT>**Managed Identities > Create**</DNT> if you don't have it.
+* A Microsoft Entra administrator set on the server. This is a person or group, **not** the collector's identity. Never make the collector's identity the administrator, because that role gives full read and write access.
+* Someone who can assign the **Directory Readers** role (Privileged Role Administrator or Global Administrator), and Contributor access on the server to change server parameters.
+* A maintenance window. Restarting the server to apply the parameters causes brief downtime.
+
+</Step>
+
+<Step>
+
+## Configure the MySQL server in Azure [#azure-config]
+
+1. Go to your server, then <DNT>**Security > Authentication**</DNT>, and set the authentication mode to **<DNT>MySQL and Microsoft Entra authentication</DNT>**.
+2. On the same page, under **<DNT>Microsoft Entra Admin</DNT>**, confirm that an administrator is listed. If it's empty, click **<DNT>Add Microsoft Entra Admin</DNT>** and select a person or group. Don't select the collector's identity.
+3. On the same page, under **<DNT>Identity</DNT>**, assign the user-assigned managed identity to the **server**. MySQL uses it to look up users in Microsoft Entra ID. This is the server's identity, not the VM's system-assigned identity. Click **<DNT>Save</DNT>**.
+4. Give the server's identity directory read access (one time). Go to <DNT>**Microsoft Entra ID > Roles and administrators > Directory Readers > Add assignments**</DNT>, and select the user-assigned identity you assigned to the server in the previous step. Without this role, `CREATE AADUSER` fails with error `9127`. The assignment can take a few minutes to take effect.
+5. Set the following server parameters in <DNT>**Settings > Server parameters**</DNT>, then restart the server. All four are static. The restart causes brief downtime.
+
+    | Parameter | Value | Why |
+    | --- | --- | --- |
+    | `performance_schema` | `ON` | Query samples, top queries, and blocking detection depend on it |
+    | `max_digest_length` | `4096` | Allows longer digest text before truncation |
+    | `performance_schema_max_digest_length` | `4096` | Same, at the Performance Schema layer |
+    | `performance_schema_max_sql_text_length` | `4096` | If a statement is truncated, the receiver skips `EXPLAIN`, so query plans are missing for long statements (default `1024`) |
+
+    Or use the Azure CLI:
+
+    ```bash
+    RG=<YOUR_RESOURCE_GROUP>; SRV=<YOUR_SERVER_NAME>
+    az mysql flexible-server parameter set -g $RG -s $SRV --name performance_schema --value ON
+    for p in max_digest_length performance_schema_max_digest_length performance_schema_max_sql_text_length; do
+      az mysql flexible-server parameter set -g $RG -s $SRV --name $p --value 4096
+    done
+    az mysql flexible-server restart -g $RG -s $SRV
+    ```
+
+<Callout variant="tip">
+  A parameter might be missing or read-only depending on the tier and version. Without `performance_schema`, query events aren't available. Larger text sizes use more memory, so watch very small Burstable servers.
+</Callout>
+
+</Step>
+
+<Step>
+
+## Set up NRDOT Collector [#setup]
+
+Install the NRDOT Collector on the VM that can reach your MySQL server:
+
+<CollapserGroup>
+
+<Collapser
+  title="For AMD64 architecture"
+  id="amd"
+>
+
+* For Debian/Ubuntu system, run:
+
+  ```bash
+  NRDOT_VERSION=$(curl -s https://api.github.com/repos/newrelic/nrdot-collector-releases/releases/latest | grep '"tag_name":' | awk -F'"' '{print $4}') && curl -L "https://github.com/newrelic/nrdot-collector-releases/releases/download/${NRDOT_VERSION}/nrdot-collector_${NRDOT_VERSION}_linux_amd64.deb" --output nrdot-collector.deb && sudo dpkg -i nrdot-collector.deb
+  ```
+* For RHEL/CentOS/OEL system, run:
+
+  ```bash
+  NRDOT_VERSION=$(curl -s https://api.github.com/repos/newrelic/nrdot-collector-releases/releases/latest | grep '"tag_name":' | awk -F'"' '{print $4}') && curl -L "https://github.com/newrelic/nrdot-collector-releases/releases/download/${NRDOT_VERSION}/nrdot-collector_${NRDOT_VERSION}_linux_x86_64.rpm" --output nrdot-collector.rpm && sudo rpm -ivh nrdot-collector.rpm
+  ```
+
+</Collapser>
+
+<Collapser
+  title="For ARM64 architecture"
+  id="arm"
+>
+
+* For Debian/Ubuntu system, run:
+
+  ```bash
+  NRDOT_VERSION=$(curl -s https://api.github.com/repos/newrelic/nrdot-collector-releases/releases/latest | grep '"tag_name":' | awk -F'"' '{print $4}') && curl -L "https://github.com/newrelic/nrdot-collector-releases/releases/download/${NRDOT_VERSION}/nrdot-collector_${NRDOT_VERSION}_linux_arm64.deb" --output nrdot-collector.deb && sudo dpkg -i nrdot-collector.deb
+  ```
+
+* For RHEL/CentOS/OEL system, run:
+
+  ```bash
+  NRDOT_VERSION=$(curl -s https://api.github.com/repos/newrelic/nrdot-collector-releases/releases/latest | grep '"tag_name":' | awk -F'"' '{print $4}') && curl -L "https://github.com/newrelic/nrdot-collector-releases/releases/download/${NRDOT_VERSION}/nrdot-collector_${NRDOT_VERSION}_linux_arm64.rpm" --output nrdot-collector.rpm && sudo rpm -ivh nrdot-collector.rpm
+  ```
+
+</Collapser>
+
+</CollapserGroup>
+
+</Step>
+
+<Step>
+
+## Create the MySQL user and grants [#user]
+
+The **Microsoft Entra administrator** of the server (or a member of the admin group) runs this step. `CREATE AADUSER` only works on a connection made with a Microsoft Entra account, not with the password administrator. After the grants are applied, the VM's managed identity can connect, and the collector uses it automatically.
+
+1. Connect to MySQL as the Microsoft Entra administrator. Sign in with your own account. Don't use `az login --identity`, because the VM's identity can't create users. Replace `<ENTRA_ADMIN_UPN>` with the administrator's sign-in name, for example `admin@yourcompany.com`. If the administrator is a group, use the group name.
+
+    ```bash
+    az login --use-device-code
+    TOKEN=$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)
+
+    mysql -h <YOUR-SERVER>.mysql.database.azure.com -u "<ENTRA_ADMIN_UPN>" \
+      --enable-cleartext-plugin --password="$TOKEN" --ssl-mode=REQUIRED
+    ```
+
+    Run the `TOKEN` and `mysql` commands in the same terminal session. The token expires after about an hour.
+
+2. To create the AADUSER user, run the following commands at the `mysql>` prompt. Replace `<YOUR_VM_NAME>` with the VM name, which is the identity name (32 characters or fewer). Replace `<client-id>` with the identity's Application (client) ID. To find it, copy the **<DNT>Object (principal) ID</DNT>** from the VM's **<DNT>Identity</DNT>** page, search for it in <DNT>**Microsoft Entra ID > Enterprise applications**</DNT>, and copy the **<DNT>Application ID</DNT>**.
+
+    ```sql
+    CREATE AADUSER '<YOUR_VM_NAME>' IDENTIFIED BY '<client-id>';
+
+    -- Query samples and top queries
+    GRANT SELECT ON performance_schema.* TO '<YOUR_VM_NAME>'@'%';
+    GRANT SELECT ON *.* TO '<YOUR_VM_NAME>'@'%';
+    GRANT REPLICATION CLIENT ON *.* TO '<YOUR_VM_NAME>'@'%';
+    GRANT PROCESS ON *.* TO '<YOUR_VM_NAME>'@'%';
+
+    -- Optional: wait-time data (timer_wait on query samples)
+    GRANT UPDATE ON performance_schema.setup_consumers TO '<YOUR_VM_NAME>'@'%';
+
+    SHOW GRANTS FOR '<YOUR_VM_NAME>'@'%';
+    ```
+
+    | Grant | Needed for |
+    | --- | --- |
+    | `SELECT` on `performance_schema.*` | Query samples and top queries |
+    | `SELECT` on `*.*` | `EXPLAIN` query plans. MySQL checks read access to the tables in each statement |
+    | `REPLICATION CLIENT` | Replica status |
+    | `PROCESS` | InnoDB and process metrics |
+    | `UPDATE` on `performance_schema.setup_consumers` (optional) | Lets the receiver enable the `events_waits_current` consumer, which fills in wait time |
+
+<Callout variant="important">
+  `SELECT ON *.*` lets the collector read data in every database. If that isn't acceptable, replace it with `GRANT SELECT ON <YOUR_APP_DB>.* TO '<YOUR_VM_NAME>'@'%';` for each database you want query plans for. Metrics, query samples, and top queries still work, but plans are missing for statements on tables the user can't read.
+</Callout>
+
+3. Verify the login. On the VM, request a token for the VM's system-assigned identity and connect as the new user:
+
+    ```bash
+    TOKEN=$(curl -s -H Metadata:true \
+      "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://ossrdbms-aad.database.windows.net" \
+      | jq -r .access_token)
+
+    mysql -h <YOUR-SERVER>.mysql.database.azure.com -u "<YOUR_VM_NAME>" \
+      --enable-cleartext-plugin --password="$TOKEN" --ssl-mode=REQUIRED \
+      -e "SELECT CURRENT_USER(); SHOW GRANTS;"
+    ```
+
+    `CURRENT_USER()` returns `<YOUR_VM_NAME>@%`, and `SHOW GRANTS` lists the grants from the previous step. If `TOKEN` is empty, the system-assigned identity is off for the VM.
+
+</Step>
+
+<Step>
+
+## Configure NRDOT Collector [#configure]
+
+1. Create a configuration file named `mysql-config.yaml`:
+
+    ```bash
+    sudo nano /etc/nrdot-collector/mysql-config.yaml
+    ```
+
+2. Add the following configuration to the `mysql-config.yaml` file. Replace `<YOUR-SERVER>`, `<YOUR_VM_NAME>`, and `<YOUR_LICENSE_KEY>` with your values:
+
+    ```yaml
+    extensions:
+      azure_auth:
+        managed_identity: {}
+        scopes:
+          - https://ossrdbms-aad.database.windows.net/.default
+
+    receivers:
+      nrmysql:
+        endpoint: <YOUR-SERVER>.mysql.database.azure.com:3306
+        transport: tcp
+        username: <YOUR_VM_NAME>
+        db_auth: azure_auth
+        tls:
+          insecure: false
+        collection_interval: 15s
+        initial_delay: 1s
+        statement_events:
+          digest_text_limit: 4096
+          time_limit: 24h
+          limit: 500
+        query_sample_collection:
+          max_rows_per_query: 100
+          allowed_comment_keys: [nr_service_guid]
+        top_query_collection:
+          lookback_time: 60
+          max_query_sample_count: 5000
+          top_query_count: 200
+          collection_interval: 60s
+          query_plan_cache_size: 1000
+          query_plan_cache_ttl: 1h
+          allowed_comment_keys: [nr_service_guid]
+        events:
+          db.server.query_sample:
+            enabled: true
+          db.server.top_query:
+            enabled: true
+          db.server.query_plan:
+            enabled: true
+        resource_attributes:
+          db.system.version:
+            enabled: true
+        metrics:
+          mysql.query.count:
+            enabled: true
+          mysql.query.slow.count:
+            enabled: true
+          mysql.commands:
+            enabled: true
+          mysql.innodb.data_file.io:
+            enabled: true
+
+    processors:
+      batch:
+
+    exporters:
+      otlp/newrelic:
+        endpoint: https://otlp.nr-data.net:4318  # EU accounts: https://otlp.eu01.nr-data.net:4318
+        headers:
+          api-key: <YOUR_LICENSE_KEY>
+        compression: gzip
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+
+    service:
+      extensions: [azure_auth]
+      pipelines:
+        metrics:
+          receivers: [nrmysql]
+          processors: [batch]
+          exporters: [otlp/newrelic]
+        logs:
+          receivers: [nrmysql]
+          processors: [batch]
+          exporters: [otlp/newrelic]
+    ```
+
+<Callout variant="tip">
+  * Leave `managed_identity: {}` empty so Azure uses the VM's system-assigned identity, and set `username` to the VM name (32 characters or fewer).
+  * `scopes` is required. The extension defaults to the Azure SQL scope, which MySQL rejects.
+  * Don't set `password`. `db_auth` and `password` are mutually exclusive.
+  * `tls.insecure` must be `false`.
+  * The `logs` pipeline is required, because `db.server.top_query` and `db.server.query_sample` are log events.
+  * To monitor several MySQL servers from one collector, see [Configure multiple receivers](/docs/opentelemetry/db360/mysql/multi-receiver).
+</Callout>
+
+</Step>
+
+<Step>
+
+## Validate NRDOT Collector configuration [#validate]
+
+1. Update the config path to point to your new `mysql-config.yaml` file:
+
+    ```bash
+    sudo sed -i 's|OTELCOL_OPTIONS="--config=/etc/nrdot-collector/config.yaml"|OTELCOL_OPTIONS="--config=/etc/nrdot-collector/mysql-config.yaml"|' /etc/nrdot-collector/nrdot-collector.conf
+    ```
+
+2. Validate the NRDOT Collector configuration to ensure it's correctly formatted and will work properly:
+
+    ```bash
+    sudo /usr/bin/nrdot-collector validate --config=/etc/nrdot-collector/mysql-config.yaml
+    ```
+
+</Step>
+
+<Step>
+
+## Restart NRDOT Collector [#restart]
+
+After updating your configuration, restart the NRDOT Collector service:
+
+```bash
+sudo systemctl restart nrdot-collector
+```
+
+Check the collector log for permission or connection errors:
+
+```bash
+sudo journalctl -u nrdot-collector -n 50 --no-pager
+```
+
+</Step>
+
+<Step>
+
+## Find and use your data [#find]
+
+Wait 2 to 3 minutes, then:
+
+1. Go to <DNT>**[one.newrelic.com](https://one.newrelic.com) > All Capabilities > Databases**</DNT>.
+2. From the **<DNT>Entity type</DNT>** dropdown, select <DNT>**MySQL instance**</DNT>, then click <DNT>**Apply**</DNT>.
+3. Select your MySQL database from the list of entities.
+
+To generate query events, run `SELECT SLEEP(20);` on the server. Slow queries are counted after `long_query_time` (default 10 seconds). Query plans appear only if the server parameters and `SELECT` grants above are in place.
+
+</Step>
+
+</Steps>
+
+## Troubleshooting [#troubleshooting]
+
+| Symptom | Cause or fix |
+| --- | --- |
+| Connection times out | Add the VM's IP address to the server firewall, or use private access. |
+| `CREATE AADUSER`: "only Azure AD accounts can create…" | You connected as the password administrator. Reconnect as the Microsoft Entra administrator. |
+| Error `9127` on `CREATE AADUSER` | The server's identity lacks the Directory Readers role, or the assignment hasn't taken effect yet. Wait a few minutes and retry. |
+| Entra sign-in to MySQL is rejected | Check that the authentication mode is **MySQL and Microsoft Entra authentication**, a Microsoft Entra administrator is set, and you signed in as that administrator. |
+| `GRANT` fails with "not allowed to create a user" | `CREATE AADUSER` didn't succeed. Fix that first. |
+| `Access denied` with a valid token | The MySQL user is missing, the name or client ID doesn't match, or the token belongs to a different identity. |
+| Empty token | The system-assigned identity is off for the VM. |
+| No query events | Needs the `logs` pipeline, `performance_schema` on, and a run time above 60 seconds. |
+| Query plans missing | Check `performance_schema_max_sql_text_length` and the `SELECT` grants. |
+| `timer_wait` is `0` | The optional `setup_consumers` grant or the consumer setting is missing. |
+| No metrics in New Relic | Check the license key type, region endpoint, and `Exporting failed` log lines. |
+
+## Related documentation [#related]
+
+<DocTiles>
+  <DocTile title="Link your MySQL database with APM" path="/docs/opentelemetry/db360/capabilities/db-apm">Learn how to correlate your application performance with database operations.</DocTile>
+  <DocTile title="Troubleshooting guide" path="/docs/opentelemetry/db360/mysql/troubleshooting">Learn how to troubleshoot common issues with MySQL monitoring.</DocTile>
+  <DocTile title="Metrics reference" path="/docs/opentelemetry/db360/mysql/metrics-reference">Learn about the available metrics collected by the NRDOT Collector.</DocTile>
+</DocTiles>
