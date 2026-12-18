@@ -159,6 +159,17 @@ const attributeProcessor = unified()
     bullet: '*',
     fences: true,
     listItemIndent: '1',
+    handlers: {
+      // an attribute value is JSX, where a bare `{` opens an expression:
+      // `{attributes}` compiles and then throws `ReferenceError` at render.
+      // real expressions come back as `mdxExpression` nodes, so braces left
+      // in text are literal; write them as the English source does.
+      text: (node, parent, state, info) =>
+        defaultStringifyHandlers
+          .text(node, parent, state, info)
+          .replace(/\\?\{/g, '&#123;')
+          .replace(/\\?\}/g, '&#125;'),
+    },
   })
   .use(remarkMdx)
   .use(inlineCodeAttribute);
