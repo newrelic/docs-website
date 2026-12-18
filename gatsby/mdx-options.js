@@ -8,7 +8,7 @@ const remarkPlugins = [
   require('../remark-plugins/unwrap-jsx-lines'),
   require('../remark-plugins/lift-blocks'),
   require('../remark-plugins/map-explicit-jsx'),
-  require('../remark-plugins/jsx-style-strings'),
+  require('../remark-plugins/jsx-html-attributes'),
 ];
 
 // MDX 1's hard break was a lone <br>; MDX 2 adds a newline after it, which
