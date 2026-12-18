@@ -1,0 +1,609 @@
+---
+title: Résoudre les problèmes liés aux log fédérés
+type: troubleshooting
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Troubleshooting
+metaDescription: 'Diagnose and resolve common Federated Logs issues: no logs appear, logs delayed or missing, degraded setup health, and type-conflict query results.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Cette page vous aide à diagnostiquer et à résoudre les problèmes avec <DNT>Federated Logs</DNT>. Il couvre les problèmes lors de la configuration, les problèmes opérationnels et d’interrogation, les problèmes de job <DNT>Flink</DNT>, et les problèmes liés au write-ahead log (WAL).
+
+Pour les problèmes spécifiques au <DNT>Pipeline Control gateway</DNT>, tels que l&apos;installation, le DNS et les certificats, la réception des données et les performances, consultez le [dépannage du gateway Contrôle de pipeline](/docs/new-relic-control/pipeline-control/troubleshooting/gateway-issues).
+
+## Problèmes de configuration [#setup-issues]
+
+### `terraform plan` rejette votre configuration ou le nom de votre partition [#invalid-name]
+
+**Problème**: Terraform rejette la configuration ou le nom de la partition.
+
+**Symptômes**:
+
+* `terraform plan` renvoie une erreur de validation mentionnant `setup_name` ou un nom de table de partition, avant que quoi que ce soit ne soit créé.
+* Avec `Log_Federated` comme nom de partition, l’erreur n’apparaît pas au niveau supérieur. Cela n’apparaît que lorsque Terraform atteint le module de partition, ce qui peut donner l’impression de provenir d’un niveau plus profond que prévu.
+
+**Solution**:
+
+1. **Vérifiez le nom de la configuration.** `setup_name` doit utiliser uniquement des lettres minuscules, des chiffres, et des traits d’union, comporter de 3 à 26 caractères, et ne pas commencer, ni se terminer par un trait d’union.
+2. **Vérifiez les noms des partitions.** Les noms dans `partition_tables` doivent commencer par `Log_`, comme `Log_my_partition`.
+3. **N&apos;utilisez pas `Log_Federated`** comme nom de partition, quelle que soit la casse. Ce nom est réservé à la partition par défaut. Pour modifier la rétention de la partition par défaut, utilisez `default_table_setting`.
+
+### `terraform apply` échoue avec une erreur `NEW_RELIC_API_KEY` [#api-key-missing]
+
+**Problème**: pour appeler NerdGraph, `data-processing.tf`, et `federated-logs.tf` ont tous deux besoin que votre clé API utilisateur New Relic soit définie comme variable d&apos;environnement `NEW_RELIC_API_KEY`.
+
+**Symptômes**:
+
+* L’exécution de `terraform apply` pour `data-processing.tf` ou `federated-logs.tf` échoue avec une erreur mentionnant `NEW_RELIC_API_KEY`.
+* Si vous n’avez jamais exporté la variable, Terraform peut échouer avec une erreur Python telle que `KeyError: 'NEW_RELIC_API_KEY'`.
+
+**Solution**:
+
+Dans le terminal ou le pipeline CI/CD où vous exécutez `terraform apply`, exportez la variable, puis exécutez `terraform apply` à nouveau :
+
+```bash
+export NEW_RELIC_API_KEY="your-api-key"
+```
+
+### `terraform apply` échoue avec une erreur « aucune clé de licence disponible » [#license-key-missing]
+
+**Problème**: pour permettre à Flink d’envoyer des métriques, `data-processing.tf` a besoin que votre clé de licence New Relic soit définie comme variable d’environnement `NEW_RELIC_LICENSE_KEY`. `federated-logs.tf` n’en a pas besoin.
+
+**Symptômes**:
+
+* L’exécution de `terraform apply` pour `data-processing.tf` échoue avec `Error: no license key available. Set var.newrelic_license_key or the NEW_RELIC_LICENSE_KEY environment variable.`
+
+**Solution**:
+
+Dans le terminal ou le pipeline CI/CD où vous exécutez `terraform apply`, exportez-le d’abord :
+
+```bash
+export NEW_RELIC_LICENSE_KEY="your-license-key"
+```
+
+### `data-processing.tf` échoue lors du téléchargement du JAR Flink [#flink-jar-download-fails]
+
+**Problème**: le téléchargement du JAR Flink échoue.
+
+**Symptômes**:
+
+* `terraform apply` sur `data-processing.tf` échoue avec `Access denied to ... (HTTP 401/403)` ou `JAR not found at ... (HTTP 404)`.
+
+**Solution**:
+
+* **401/403**: S3 a refusé l’accès au JAR dans le bucket `nr-downloads-main` public, généralement en raison de la politique de votre point de terminaison VPC. Mettez à jour la politique pour autoriser `s3:GetObject` sur ce bucket pour votre runner Terraform.
+* **404**: `flink_iceberg_commit_worker_version` est défini sur une version qui n’existe pas. Revérifiez la chaîne de version que vous transmettez.
+
+### `federated-logs.tf` échoue avec « No AWS Connection entité found for fleet\_entity\_guid » [#fleet-entity-not-found]
+
+**Problème**: `federated-logs.tf` ne trouve pas la connexion à la flotte si `data-processing.tf` n&apos;a pas encore été appliqué, ou si vous avez passé le mauvais `fleet_entity_guid`.
+
+**Symptômes**:
+
+* `terraform apply` sur `federated-logs.tf` échoue car il ne trouve pas la connexion de parc attendue, avec l&apos;erreur « No AWS Connection Entity found for fleet\_entity\_guid ».
+
+**Solution**:
+
+Appliquez d’abord `data-processing.tf`, puis passez sa sortie `fleet_entity_guid` dans `federated-logs.tf`.
+
+### Dans une configuration inter-comptes, les fichiers arrivent dans S3 mais les requêtes ne renvoient rien, sans erreur [#cross-account-metadata-silent]
+
+**Problème**: si vous avez déployé `federated-logs.tf` dans un compte AWS différent de `data-processing.tf`, la file d’attente SQS rejette les livraisons EventBridge provenant du compte de stockage, à moins que son ID ne soit dans `allowed_source_account_ids`.
+
+**Symptômes**:
+
+* Tout s&apos;applique sans erreur.
+* Les données ne deviennent jamais interrogeables, même au-delà du décalage habituel des métadonnées décrit dans [Les fichiers apparaissent dans S3, mais interroger la partition ne renvoie aucune ligne](#logs-not-queryable).
+
+**Solution**:
+
+Ajoutez l’ID du compte de stockage à `allowed_source_account_ids` dans `data-processing.tf`, puis réappliquez-le. Pour confirmer, vérifiez la métrique `FailedInvocations` pour la règle EventBridge dans le compte de stockage.
+
+### Une nouvelle configuration ou partition ne reçoit pas de logs [#new-setup-partition-not-receiving]
+
+**Problème**: vous avez créé une nouvelle configuration ou partition, mais aucun log n’y arrive.
+
+**Solution**:
+
+1. **Confirmez que Terraform s’est appliqué avec succès** pour la configuration ou la partition, sans erreurs.
+2. **Confirmez que vous avez terminé le flux guidé**, y compris les conditions de routage et la confirmation du déploiement dans le contrôle de la flotte.
+3. **Exécutez la vérification de bout en bout** décrite dans [Configurer et paramétrer les logs fédérés](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup) pour valider le pipeline.
+4. Vérifiez que votre nouvelle partition apparaît sous **Logs &gt; Data Partitions &gt; Federated Logs**.
+
+## Problèmes opérationnels et d’interrogation [#operational-querying-issues]
+
+Pour vérifier la santé de vos configurations, du job Flink et du write-ahead log, consultez [Monitorer la santé de la configuration](/docs/logs/federated-logs/monitor-setup-health). La plupart des problèmes de flux de données peuvent également être diagnostiqués à partir des widget **Data Throughput**, **Data Drop Events** et **E2E Latency** du dashboard de monitoring essentiel du gateway. Si un symptôme ci-dessous pointe vers votre gateway ou vos ressources AWS, ce dashboard est l’endroit le plus rapide pour le confirmer.
+
+### Aucun log n’apparaît dans votre partition fédérée [#no-logs-appear]
+
+**Problème**: après la configuration, interroger votre partition ne renvoie aucune ligne. Par exemple, `SELECT * FROM Log_federated SINCE 1 hour ago` ne renvoie rien.
+
+**Solution**:
+
+1. **Confirmez que les logs atteignent le gateway.** Sur le dashboard de monitoring essentiel du gateway, vérifiez le **Data Throughput (MB/s)**. S’il est à zéro, les logs n’arrivent pas à le gateway. Vérifiez que vos redirecteurs de logs pointent vers le point de terminaison du gateway. Consultez [Modifier la configuration de l’agent](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/).
+
+2. **Vérifiez les logs du gateway pour détecter des erreurs.** Recherchez les erreurs de démarrage, d’identifiants, ou d’écriture S3 :
+
+   ```shell
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "error|panic|assumerole|credential|accessdenied|putobject"
+   ```
+
+3. **Vérifiez vos conditions de routage.** Confirmez que les conditions que vous avez définies lors de la configuration correspondent aux log que vous envoyez. Les noms et les valeurs d’attribut sont sensibles à la casse.
+
+4. **Confirmez que le déploiement du gateway a été appliqué.** Dans le contrôle de la flotte, vérifiez que le déploiement que vous avez créé lors de la configuration s’affiche comme **Confirmed**.
+
+5. **Vérifiez que les fichiers arrivent dans S3 :**
+
+   ```bash
+   aws s3 ls s3://<your-bucket>/<your-prefix>/ --recursive | tail
+   ```
+
+   Si les fichiers arrivent mais que vous ne pouvez toujours pas exécuter de requête sur les données, reportez-vous à [Les fichiers apparaissent dans S3, mais l&apos;exécution d&apos;une requête sur la partition ne renvoie aucune ligne](#logs-not-queryable).
+
+<Callout variant="tip">
+Exécutez la vérification de bout en bout décrite dans [Configurer et paramétrer les logs fédérés](/docs/logs/federated-logs/set-up-and-configure-federated-logs#setup) pour confirmer le pipeline complet de votre gateway vers New Relic.
+</Callout>
+
+### Les logs sont retardés, ou moins nombreux que prévu [#logs-delayed-missing]
+
+**Problème**: vous constatez des lacunes dans vos logs fédérés, ou vous voyez moins de log que prévu.
+
+**Solution**:
+
+1. **Vérifiez s&apos;il y a des données rejetées.** Sur le dashboard de monitoring essentiel du gateway, consultez **Data Drop Events**. Si WAL est activé, ce widget ne signale pas les pertes WAL, car ces métriques en mémoire ne sont pas signalées sur les parcs WAL. Exécutez plutôt la requête dans [Monitorer la santé du WAL](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health), puis référez-vous à [Problèmes de write-ahead log](#wal-issues). Une valeur non nulle signifie que le gateway a rejeté des données, par exemple lorsqu&apos;une file d&apos;attente interne se remplit. Les logs peuvent être rejetés même lorsqu&apos;ils correspondent à vos conditions de routage.
+2. **Vérifiez si le gateway est surchargé.** Passez en revue le **Data Throughput** et la **Service Health**. Si le débit est proche de sa capacité, réduisez le volume routé vers le stockage fédéré en resserrant vos conditions de routage, ou augmentez la capacité de votre gateway. Consultez [Dimensionnement et mise à l&apos;échelle](/docs/new-relic-control/pipeline-control/gateway/sizing-and-scaling) pour obtenir des conseils.
+3. **Tenez compte du décalage normal des métadonnées.** Les nouveaux fichiers de log deviennent généralement requêtables dans les secondes qui suivent leur écriture, selon vos paramètres de traitement par lots. Reportez-vous à [Délai avant requête](/docs/logs/federated-logs/tune-performance#latency).
+
+### Les fichiers apparaissent dans S3, mais interroger la partition ne renvoie aucune ligne [#logs-not-queryable]
+
+**Problème**: les fichiers Parquet arrivent dans votre bucket S3, mais l&apos;exécution d&apos;une requête sur la partition ne renvoie rien au-delà du décalage normal des métadonnées.
+
+**Solution**:
+
+1. Pour écarter un décalage normal des métadonnées, **patientez quelques secondes, ou jusqu&apos;à votre [intervalle de vidage](/docs/logs/federated-logs/tune-performance#flush-interval) plus environ 5 secondes,** et effectuez une nouvelle requête.
+2. **Vérifiez les ressources de mise à jour des métadonnées** dans le compte AWS où vous avez appliqué `data-processing.tf`.
+
+Une fois qu’un fichier arrive dans S3, une règle EventBridge envoie une notification à ce sujet vers une file d’attente SQS. Une application Amazon Managed Service for Apache Flink lit chaque notification et valide le fichier dans les métadonnées de la table, ce qui rend ses logs interrogeables. Si Flink ne peut pas valider un fichier, la notification est déplacée vers une file d’attente des lettres mortes, une file d’attente distincte qui contient les messages ayant échoué. Vérifiez chaque étape dans l&apos;ordre suivant :
+
+1. L&apos;application Flink est <DNT>**Running**</DNT>. Si ce n&apos;est pas le cas, consultez [Les fichiers arrivent dans S3, mais l&apos;application Flink ne s&apos;exécute pas](#flink-not-running).
+2. La file d’attente SQS reçoit des messages, et son accumulation n’augmente pas. S’il reste vide, vérifiez que la règle EventBridge existe dans votre compte de stockage.
+3. La file d’attente de lettres mortes (`<prefix>-flink-sqs-dlq`) est vide. Si elle contient des messages, Flink n’a pas pu valider ces fichiers. Reportez-vous à [La file d’attente de lettres mortes contient des messages](#dlq-messages).
+
+### Une colonne est nulle ou a une valeur inattendue [#column-null-unexpected]
+
+**Problème**: le même attribut arrive avec des types de données différents selon vos applications, par exemple, `status_code` comme entier depuis un service et comme chaîne de caractères depuis un autre. Certaines valeurs se retrouvent dans une colonne `attributes` de secours au lieu de la colonne typée.
+
+**Symptômes**:
+
+* Une colonne de requête est nulle même si votre application a envoyé une valeur.
+* Une colonne contient une valeur qui semble incorrecte.
+
+**Solution**:
+
+Utilisez le modèle de requête de conflit de type avec `jparse`, décrit dans [Interroger les colonnes avec des conflits de type](/docs/logs/federated-logs/query-federated-logs#type-conflicts), pour récupérer chaque valeur de la colonne. Pour éviter le conflit à l’avenir, normalisez le type de données de l’attribut, soit avec une transformation de gateway, soit à la source du log afin que chaque service envoie le même type.
+
+Si le compactage ou une requête signale `Unsupported type` ou une erreur de conversion sur une colonne, le type d’un fichier pour cette colonne ne correspond pas à la table. [Contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) avec le nom de la table et de la colonne.
+
+### Une configuration affiche une santé Dégradée [#setup-degraded]
+
+**Problème**: dégradé signifie que la vérification de vos ressources AWS par New Relic a détecté un échec de lecture ou d’écriture, le plus souvent en raison d’une autorisation révoquée ou d’une ressource supprimée.
+
+**Symptômes**:
+
+* La [liste de configuration](/docs/logs/federated-logs/monitor-setup-health#health) indique **Degraded** pour l’une de vos configurations.
+
+**Solution**:
+
+1. **Vérifiez le gateway.** Sur le dashboard de monitoring essentiel du gateway, examinez le cluster affecté.
+2. **Confirmez que les rôles et les politiques IAM existent.** Assurez-vous que les rôles et les politiques pour cette configuration existent toujours et n’ont pas été modifiés.
+3. **Confirmez que les ressources de stockage existent.** Assurez-vous que le bucket S3 et la table du catalogue Glue pour cette configuration existent toujours.
+4. **Contactez le support New Relic** si vous ne pouvez pas identifier la cause. Incluez la fenêtre de temps pendant laquelle la configuration s’est dégradée et les informations dans [Informations à recueillir pour le support](#support-information).
+
+Une configuration dégradée qui est également en pause ne peut pas être réactivée tant que vous n’avez pas résolu le problème d’accès sous-jacent.
+
+## Problèmes de job Flink [#flink-job-issues]
+
+Ces problèmes concernent le job Flink, qui lit un message de file d&apos;attente pour chaque nouveau fichier dans S3 et valide le fichier dans votre table.
+
+### Les fichiers arrivent dans S3, mais l’application Flink ne s’exécute pas [#flink-not-running]
+
+**Problème**: l’application est arrêtée ou n’a jamais démarré, rien ne lit donc la file d’attente.
+
+**Symptômes**:
+
+* Les logs ne deviennent pas requêtables.
+* Le backlog de la file d’attente augmente.
+* La configuration affiche **Degraded** avec « Aucune métrique de commit signalée pour cette configuration ».
+
+**Solution**:
+
+1. Vérifiez l’état de l’application. Sur la page **Data Processing - SQS &amp; Flink** du dashboard, **Flink Uptime vs Downtime** affiche un temps de disponibilité à zéro ou un temps d’arrêt en augmentation. Ou exécutez :
+
+   ```bash
+   aws kinesisanalyticsv2 describe-application --application-name <prefix>-flink-application --query "ApplicationDetail.ApplicationStatus"
+   ```
+
+   * Si le statut est `READY`, cela signifie que l’application est arrêtée ou n’a jamais démarré. Démarrez-la depuis la console Managed Service for Apache Flink, ou exécutez `aws kinesisanalyticsv2 start-application --application-name <prefix>-flink-application`.
+   * S’il retourne à `READY` après chaque `terraform apply`, vérifiez que `start_application` n’est pas défini sur `false` dans `data-processing.tf`, et que le rôle qui exécute Terraform possède `kinesisanalyticsv2:StartApplication`.
+
+2. Confirmez que **Queue Depth — Visible Messages** tombe à zéro.
+
+### Les commits échouent [#commits-fail]
+
+**Problème**: le job Flink ne peut pas valider les lots dans la table.
+
+**Symptômes**:
+
+* Les logs sont absents des requêtes.
+
+* La requête suivante, décrite dans [Monitorer la santé du job Flink](/docs/logs/federated-logs/monitor-setup-health#monitor-flink-job-health), renvoie un ou plusieurs lots en échec, ou **Iceberg Commit Activity** montre des échecs :
+
+  ```sql
+  FROM Metric SELECT
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+    average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+    average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+  WHERE service.name = 'flink-iceberg-commit-worker'
+  FACET setupName SINCE 1 hour ago
+  ```
+
+**Solution**:
+
+1. Si la requête précédente ne renvoie aucune donnée, vérifiez que `enable_metrics` n&apos;est pas `false` dans `data_processing`. Le job Flink n’envoie pas de métriques lorsqu’il est.
+
+2. Pour identifier pourquoi les lots ont échoué, exécutez la requête suivante :
+
+   ```sql
+   FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+   WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+   FACET errorCategory, setupName SINCE 1 hour ago
+   ```
+
+3. Faites correspondre le `errorCategory` à une action :
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   `errorCategory`
+   </th>
+
+   <th>
+   Description
+   </th>
+
+   <th>
+   Action
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `ASSUME_ROLE_FAILURE`
+   </td>
+
+   <td>
+   L’application ne peut pas assumer le rôle `pcg-writer` de la configuration
+   </td>
+
+   <td>
+   Corrigez le rôle et l’accès à l’étape 4
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `ACCESS_DENIED`
+   </td>
+
+   <td>
+   Le rôle `pcg-writer` est refusé sur S3, Glue ou KMS
+   </td>
+
+   <td>
+   Corrigez le rôle et l’accès à l’étape 4
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `OPTIMISTIC_LOCK_CONFLICT`
+   </td>
+
+   <td>
+   Un autre processus d’écriture a modifié la table au même moment. L’application effectue de nouvelles tentatives d’elle-même.
+   </td>
+
+   <td>
+   Une seule occurrence ne nécessite aucune action. Si le problème persiste, arrêtez tout ce qui écrit dans la table, comme un script manuel.
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `SCHEMA_CONFLICT`, `VALIDATION_ERROR`, `NOT_FOUND`
+   </td>
+
+   <td>
+   Un fichier ou une table que l’application ne peut pas valider
+   </td>
+
+   <td>
+   Inspectez le message ayant échoué, comme décrit dans [La file d’attente des lettres mortes contient des messages](#dlq-messages). Pour les valeurs de colonne incorrectes ou manquantes, reportez-vous à [Une colonne est nulle ou a une valeur inattendue](#column-null-unexpected).
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   Toute autre valeur
+   </td>
+
+   <td>
+   La cause n’est pas reconnue
+   </td>
+
+   <td>
+   [Contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) avec le texte `errorMessage`
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+4. Pour corriger le rôle et l’accès :
+
+* Tout d&apos;abord, trouvez l&apos;erreur dans le groupe de log de l&apos;application :
+
+  ```bash
+  aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"Failed to assume role"'
+  ```
+
+* Ensuite, confirmez que le rôle `pcg-writer` de la configuration existe, et que sa politique d’approbation et le tag `fleet_entity_guid` correspondent à la sortie `fleet_entity_guid` de `data-processing.tf`.
+
+* Ensuite, pour `ACCESS_DENIED`, confirmez que la politique du rôle autorise le bucket, la table Glue, et, si le bucket est chiffré, la clé KMS. La politique de la clé doit inclure le rôle.
+
+* Enfin, exécutez à nouveau `terraform apply` pour `federated-logs.tf` afin de restaurer le rôle, la politique d’approbation, et les tag.
+
+### L’accumulation dans la file d’attente continue d’augmenter [#queue-backlog]
+
+**Problème**: les fichiers arrivent plus vite que l’application ne les valide, ou elle ne les valide pas du tout.
+
+**Symptômes**:
+
+* **Queue Depth — Visible Messages** ou **Oldest Message Age** continue d’augmenter.
+* La file d’attente des lettres mortes est vide.
+
+**Solution**:
+
+1. Confirmez que l’application est en cours d’exécution, comme décrit dans [Les fichiers arrivent dans S3, mais l’application Flink n’est pas en cours d’exécution](#flink-not-running).
+2. Confirmez que **Failed batches** est égal à zéro, comme décrit dans [Échec des validations](#commits-fail).
+3. Si les deux sont corrects et que **Iceberg Commit Duration (ms)** continue d’augmenter, chaque commit est lent. [Contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) avec le nom de votre configuration et ces graphiques.
+
+### La file d’attente de lettres mortes contient des messages [#dlq-messages]
+
+**Problème**: les fichiers n&apos;ont pas pu être validés après `sqs_max_receive_count` livraisons, 3 par défaut, et ont été déplacés vers la file d&apos;attente de lettres mortes.
+
+**Symptômes**:
+
+* **DLQ - Approximate Visible Messages** est supérieur à zéro.
+
+**Solution**:
+
+1. Lisez quelques messages sans les supprimer :
+
+   ```bash
+   aws sqs receive-message --queue-url <dlq_url> --max-number-of-messages 5 --visibility-timeout 0 --attribute-names All --message-attribute-names All
+   ```
+
+2. La file d&apos;attente dessert l&apos;ensemble de la flotte, confirmez donc que `detail.setupId` dans le corps du message correspond à votre configuration avant d&apos;agir.
+
+3. Notez la clé S3 dans le corps, puis trouvez son erreur dans le groupe de log de l’application :
+
+   ```bash
+   aws logs filter-log-events --log-group-name /aws/kinesis-analytics/<prefix>-flink-application --filter-pattern '"<s3-key>"'
+   ```
+
+4. Corrigez la cause, comme décrit dans [Échec des validations](#commits-fail). Si l’erreur indique que le fichier lui-même est invalide, [contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) avec la clé S3.
+
+5. Redirigez les messages de la file d’attente des lettres mortes vers la file d’attente source. La redirection est manuelle, et toute redirection avant la correction renvoie les messages. Les messages datant de plus de 14 jours, la période de rétention par défaut, sont supprimés.
+
+## Problèmes liés au write-ahead log [#wal-issues]
+
+Ces problèmes s&apos;appliquent uniquement lorsque `fedLogsWal.enabled` est `true`. Pour trouver laquelle correspond, exécutez la requête dans [Monitorer l’état de santé WAL](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health).
+
+<Callout variant="important">
+Ne supprimez, ne drainez, ne déployez ni ne réduisez les pods du gateway tant que **Pending segments** ou **Quarantined segments** est supérieur à 0. Le volume WAL est supprimé avec son pod, par conséquent tous les enregistrements qui s’y trouvent et qui n’ont pas atteint S3 sont perdus, même si le gateway les a déjà acceptés. Corrigez d’abord la cause et attendez que le backlog atteigne 0.
+</Callout>
+
+### Les pods du gateway restent `Pending` après que vous avez activé WAL [#wal-pods-pending]
+
+**Problème**: le volume WAL (PVC) de chaque pod ne peut pas être créé.
+
+**Symptômes**:
+
+* Après avoir activé WAL, les pods du gateway ne démarrent pas et restent dans `Pending`.
+
+**Solution**:
+
+1. Vérifiez le volume, la StorageClass, et le pilote EBS CSI :
+
+   ```bash
+   kubectl get pvc -n <namespace> | grep wal-data
+   kubectl get sc gp3-pcg-wal
+   kubectl -n kube-system get pods -l app.kubernetes.io/name=aws-ebs-csi-driver
+   kubectl -n kube-system logs -l app=ebs-csi-controller -c ebs-plugin --tail=100 | grep -iE "accessdenied|assumerolewithwebidentity"
+   ```
+
+2. Faites correspondre le résultat :
+
+   * **StorageClass introuvable :** créez `gp3-pcg-wal`. Consultez [Configurer les prérequis de stockage](/docs/logs/federated-logs/write-ahead-log#storage-prereqs).
+   * **Aucun pod de pilote EBS CSI :** installez le module complémentaire `aws-ebs-csi-driver`.
+   * **Erreurs `AccessDenied` ou `AssumeRoleWithWebIdentity` :** le rôle IAM pour `kube-system:ebs-csi-controller-sa` est incorrect. Vérifiez sa politique d’approbation (ID OIDC, `sub`, `aud`) et que `AmazonEBSCSIDriverPolicy` est attaché.
+
+3. Ignorez la ligne de log `Retrieving IMDS metadata failed … context deadline exceeded`. C’est inoffensif.
+
+### WAL est activé, mais pas actif [#wal-not-active]
+
+**Problème**: le gateway n’a pas pu ouvrir le WAL, il s’est donc rabattu sur le tampon en mémoire. Les logs continuent de circuler, mais ils ne sont pas protégés contre les plantages.
+
+**Symptômes**:
+
+* Vous avez défini `fedLogsWal.enabled: true`, mais les logs du gateway n’affichent pas `✓ WAL ingest path ACTIVE`.
+* `wal_degraded` est 1.
+
+**Solution**:
+
+1. Faites correspondre votre installation :
+
+   * **Installé sans Flux, et il n’y a aucun montage `wal-data` ni PVC :** la configuration a été mise à jour, mais la mise à niveau Helm n’a pas été exécutée. Exécutez `helm upgrade` avec WAL activé. Référez-vous à l’onglet **Without Flux** dans [Activer WAL](/docs/logs/federated-logs/write-ahead-log#enable).
+   * **Installé sans Flux, et le volume a été supprimé alors que la configuration contient toujours `enabled: true`:** définissez `fedLogsWal.enabled: false`, ou rajoutez le volume.
+   * **Montage présent et PVC `Bound`, mais toujours dégradé :** vérifiez si `fedLogsWal.dir` correspond au chemin de montage, `/var/wal`. Si c’est le cas, [contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) avec les logs du pod du gateway.
+
+2. Pour confirmer la correction, réexécutez [Valider que WAL est en cours d&apos;exécution](/docs/logs/federated-logs/write-ahead-log#validate-enable) et vérifiez que `wal_degraded` est égal à 0 sur chaque pod.
+
+### Les redirecteurs de logs reçoivent HTTP 503 ou gRPC UNAVAILABLE [#wal-503]
+
+**Problème**: le volume WAL a atteint `disk_high_watermark`, 0,85 par défaut, le gateway refuse donc les nouveaux enregistrements jusqu’à ce qu’elle téléverse ce qui se trouve sur le disque. Le refus peut faire l&apos;objet d&apos;une nouvelle tentative. Le forwarder conserve les enregistrements dans son propre tampon et réessaie, rien n&apos;est donc perdu à moins que le forwarder ne manque de tampon ou de tentatives. Toutes les partitions sur un pod de gateway partagent un seul volume WAL, le seuil s&apos;applique donc à leur utilisation combinée.
+
+**Symptômes**:
+
+* Vos redirecteurs de logs signalent HTTP 503 ou gRPC `UNAVAILABLE` provenant du gateway.
+* **Disque utilisé %** est proche de `disk_high_watermark`.
+
+**Solution**:
+
+* Si **Oldest pending** continue d’augmenter, les chargements vers S3 constituent le goulot d’étranglement. Corrigez cela en premier, comme décrit dans [Les logs atteignent S3 en retard, et le backlog WAL continue d’augmenter](#wal-backlog).
+* Si les téléversements suivent le rythme mais que le disque se remplit toujours pendant les pics, le volume est trop petit pour votre volume de pointe. Augmentez `fedLogsWal.size`, ajustez `disk_high_watermark`, ou augmentez le nombre de réplicas du gateway.
+
+### Les logs atteignent S3 en retard, et l&apos;arriéré du WAL continue de s&apos;accumuler [#wal-backlog]
+
+**Problème**: le gateway accepte les enregistrements mais ne peut pas les téléverser vers S3 assez rapidement.
+
+**Symptômes**:
+
+* **Pending segments** et **Oldest pending** continuent d’augmenter.
+* Les nouveaux fichiers arrivent dans S3 en retard ou pas du tout.
+
+**Solution**:
+
+1. Vérifiez les logs du gateway pour détecter les erreurs S3 :
+
+   ```bash
+   kubectl logs <gateway-pod> -n <namespace> --tail=500 | grep -iE "accessdenied|putobject|throttl|slowdown|timeout"
+   ```
+
+   * **Accès refusé :** le rôle IAM ou la politique de bucket du gateway a changé.
+   * **Délais d’attente ou erreurs DNS :** vérifiez votre point de terminaison VPC pour S3 et le chemin réseau du cluster vers S3.
+   * **Limitation (`SlowDown`) :** S3 limite le débit des requests vers votre préfixe. [Contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket) pour obtenir des conseils d&apos;optimisation.
+
+2. S’il n’y a pas d’erreurs S3, vérifiez le CPU du pod du gateway. S’il est élevé, augmentez le nombre de réplicas du gateway.
+
+<Callout variant="important">
+Ne redémarrez pas les pods du gateway pour vider le backlog. Un redémarrage supprime le volume WAL, et l&apos;arriéré avec lui.
+</Callout>
+
+### Les logs sont manquants après un redémarrage de pod, un déploiement, une réduction d’échelle ou une perte de nœud [#wal-logs-missing]
+
+**Problème**: WAL protège les enregistrements contre les plantages de processus et de conteneur, et non contre la perte du pod. Lorsqu&apos;un pod s&apos;arrête, le gateway téléverse son WAL vers S3 dans le délai de grâce de terminaison. Les enregistrements encore sur le disque lorsque le pod se termine sont perdus avec son volume. Pour plus de détails, reportez-vous à la limite de durabilité dans [Write-Ahead Log pour les logs fédérés](/docs/logs/federated-logs/write-ahead-log).
+
+**Symptômes**:
+
+* Des logs d’une fenêtre de temps sont manquants, et l’écart correspond au remplacement des pods du gateway.
+* **Non drainé à l’arrêt** est supérieur à 0. Il compte les segments, pas les enregistrements.
+
+**Solution**:
+
+Découvrez ce qui a remplacé le pod, puis agissez sur la cause :
+
+<table>
+<thead>
+<tr>
+<th>
+Cause
+</th>
+
+<th>
+Action
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Le téléversement lors de l’arrêt a pris environ autant de temps que la période de grâce
+</td>
+
+<td>
+Augmentez le délai de grâce de terminaison du pod au-delà du temps de téléversement d’arrêt observé
+</td>
+</tr>
+
+<tr>
+<td>
+S3 était inaccessible pendant l&apos;arrêt
+</td>
+
+<td>
+Corrigez l’accès S3, comme décrit dans [Les logs atteignent S3 en retard, et le backlog WAL continue d’augmenter](#wal-backlog). Définissez `drain_no_progress_timeout` pour déclencher la sortie rapide d’un pod bloqué au lieu de patienter pendant tout le délai de grâce.
+</td>
+</tr>
+
+<tr>
+<td>
+Déploiement ou réduction d’échelle alors qu’un backlog existait
+</td>
+
+<td>
+Attendez que les **Pending segments** atteignent 0 avant de procéder à un déploiement ou à une réduction d&apos;échelle
+</td>
+</tr>
+
+<tr>
+<td>
+Défaillance de nœud ou suppression forcée de pod
+</td>
+
+<td>
+Aucune action. Ce comportement est attendu, car WAL ne protège pas contre la perte du pod.
+</td>
+</tr>
+</tbody>
+</table>
+
+### Les segments en quarantaine sont supérieurs à 0 [#wal-quarantined]
+
+**Problème**: le gateway a cessé de réessayer le téléversement pour certains segments. Leurs enregistrements sont toujours sur le volume WAL du pod, mais ils n’atteindront pas S3 et sont perdus lorsque le pod est supprimé.
+
+**Symptômes**:
+
+* **Quarantined segments** est supérieur à 0 sur un ou plusieurs pod.
+
+**Solution**:
+
+1. Ne supprimez pas le pod, et ne le redémarrez pas.
+2. [Contactez le support de New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket). Incluez le nom du pod, l’heure de début de la quarantaine, les logs du pod du gateway autour de cette heure, et le résultat de la requête dans [Monitorer la santé du WAL](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health).
+
+## Informations à recueillir pour le support [#support-information]
+
+Si une solution proposée ici ne résout pas votre problème, [contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket). Pour les aider à le diagnostiquer, incluez les éléments suivants :
+
+* Votre **nom de configuration**, votre **région AWS**, et la **partition** que vous interrogez.
+* Votre code Terraform pour `data-processing.tf` et `federated-logs.tf`.
+* Les détails de configuration de votre gateway : si Agent Control s’exécute avec Flux ou sans (fluxless), les détails de votre flotte, et votre équilibreur de charge.
+* Les détails de votre cluster.
+* La configuration du gateway déployée, y compris vos règles de routage et de partition configurées.
+* Les détails de l’agent et la configuration de l’agent de vos sources de log.
+* Les logs du pod du gateway. Pour les envoyer à New Relic, utilisez l&apos;agent d&apos;infrastructure.
+* Les logs du job Flink. Ils sont dans CloudWatch, donc intégrez l’observabilité CloudWatch pour les collecter.
+* Une capture d’écran du [dashboard des logs fédérés](/docs/logs/federated-logs/monitor-setup-health#health) pour la fenêtre de temps concernée. Assurez-vous que `enable_dashboard` est `true` dans `federated-logs.tf`.
+* La présence de données dans votre bucket S3, et la structure de fichiers de votre partition S3.
+* Pour les problèmes de validation, le résultat des requêtes dans [Échec des validations](#commits-fail) pour la fenêtre de temps concernée.
+* Si vous avez [activé WAL](/docs/logs/federated-logs/write-ahead-log#enable), incluez le résultat de la requête de [Monitorer la santé de WAL](/docs/logs/federated-logs/monitor-setup-health#monitor-wal-health) pour la fenêtre de temps concernée.

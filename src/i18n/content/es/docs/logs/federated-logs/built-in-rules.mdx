@@ -1,0 +1,115 @@
+---
+title: Reglas integradas de Federated Logs
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Every Federated Logs setup automatically runs a set of built-in log-processing rules at the gateway before logs are written to S3.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Cada configuración de <DNT>Federated Logs</DNT> ejecuta las siguientes reglas integradas en el pipeline de <DNT>gateway</DNT> antes de que los logs se escriban en S3. Las reglas se ejecutan en el orden indicado a continuación y se aplican a todas las configuraciones automáticamente. No los agrega ni los configura. Las reglas integradas se ejecutan después del enrutamiento de configuración y antes del enrutamiento de partición.
+
+Las reglas integradas aparecen como nodos en el mapa del pipeline de la UI de <DNT>Pipeline Control</DNT>, por lo que puede confirmar que están activas para una configuración determinada.
+
+## Referencia de reglas integradas [#built-in-rules]
+
+Cada regla tiene un identificador `type` estable, su nombre interno, que permanece igual incluso si cambia el nombre a mostrar.
+
+| Nombre de la regla                                          | `type` identificador            | Qué hace                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Logs en el contexto para logs de APM                        | `logs_in_context_apm`           | Extrae el contexto de la traza y la entidad (`entity.guid`, `trace.id`, `span.id`, `entity.name`, `hostname`) del marcador `NR-LINKING` en el cuerpo del log, elimina el marcador del cuerpo y agrega `parsed_rule: "nr_linking"`. Los valores existentes para estos atributos se sobrescriben. Habilita Logs-in-Context para los logs decorados por agentes APM.                                                                                                                                                                                                                                                                                                           |
+| Logs en el contexto para logs del agente de infraestructura | `logs_in_context_infra`         | Agrega el contexto de la entidad (`entity.guid`) a los logs del agente de infraestructura de New Relic, lo que habilita Logs en el contexto. También establece un atributo llamado `log.source` en `"infrastructure-agent"`. Luego, el eliminador de prefijos de atributo renombra `log.source` a `source`. Si ya hay un `entity.guid` de APM presente en el registro, no se sobrescribe.                                                                                                                                                                                                                                                                                   |
+| Agregar timestamp faltante                                  | `add_missing_timestamp`         | Establece el timestamp del registro si falta uno. Si el registro contiene un atributo `timestamp`, lo analiza y lo utiliza como timestamp oficial, registrando el formato detectado en `timestamp_override`. Formatos admitidos: epoch entero en segundos, milisegundos, microsegundos o nanosegundos, e ISO 8601 en las formas `YYYY-MM-DDTHH:MM:SSZ`, `YYYY-MM-DDTHH:MMZ` y `YYYY-MM-DD`. Las épocas flotantes, las cadenas numéricas entre comillas y los desplazamientos UTC numéricos no se analizan y se dejan sin cambios. Esta regla se ejecuta antes del análisis de JSON, por lo que un timestamp dentro de un mensaje JSON no se utiliza como hora del registro. |
+| Normalización del nombre del atributo                       | `normalize_attribute_names`     | Renombra las variantes comunes de nombres de atributos a nombres canónicos: `MESSAGE`, `LOG`, `log`, `msg` a `message` y `pod.name` a `pod_name`. Si un registro ya tiene un atributo `message`, se descarta cualquier otra variante en el mismo registro. Si utiliza `MESSAGE`, `LOG`, `log` o `msg` para un fin distinto al mensaje de log, cambie el nombre del atributo antes de que llegue al gateway para evitar la pérdida de datos.                                                                                                                                                                                                                                 |
+| Analizar mensaje JSON                                       | `parse_json_message`            | Analiza una cadena JSON en el atributo `message` para convertirla en campos estructurados y consultables. Analiza de forma recursiva hasta 10 niveles de profundidad. Solo se expanden los objetos JSON. Las matrices JSON se dejan como cadenas. No analiza el cuerpo del log de OTLP.                                                                                                                                                                                                                                                                                                                                                                                     |
+| Aplanar mensaje JSON                                        | `flatten_json_message`          | Desempaqueta el objeto `message` estructurado que produce Analizar mensaje JSON en atributos individuales de nivel superior (por ejemplo, `message.level`, `message.user.id` y `message.user.name`). El campo `message` se elimina después de desempaquetarse.                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Eliminador de prefijos de atributos                         | `attribute_prefix_remover`      | Elimina los prefijos iniciales de los nombres de los atributos (`message.`, `attributes.`, `log.` y `kubernetes.`), de modo que `message.level` se convierte en `level`. Consulte [Eliminador de prefijo de atributo](#attribute-prefix-remover).                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Validar longitud de la clave del atributo                   | `validate_attribute_key_length` | Descarta los atributos cuyos nombres superan los 255 bytes, están vacíos o contienen caracteres de control. Registra el motivo en el atributo `newrelic.logs.metadata` — `attributeNameTooLong`, `attributeNameEmpty` o `attributeNameInvalidCharacters`. Consulte [Validar longitud de la clave del atributo](#validate-attribute-key-length).                                                                                                                                                                                                                                                                                                                             |
+| Patrones Grok integrados                                    | `builtin_grok_patterns`         | Extrae campos estructurados de formatos de log comunes. Establezca el atributo `logtype` en los logs para activarlo. Valores admitidos: `apache`, `apache_error`, `nginx`, `nginx-error`, `alb`, `elb`, `cloudfront-web`, `iis_w3c`, `linux_messages`, `ktranslate-health`, `aws-flowlogs-nr-v1`. Los logs sin un `logtype` coincidente no se modifican. Consulte [Patrones Grok integrados](#grok-patterns).                                                                                                                                                                                                                                                               |
+| Agregar ID de mensaje                                       | `add_message_id`                | Agrega un atributo `messageId` único y ordenado cronológicamente a cada registro de log en el formato `{seconds}-{nanoseconds}-{random8chars}`, por ejemplo 1792411201-0-3f9a1c7e.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+
+## Eliminador de prefijos de atributos [#attribute-prefix-remover]
+
+El eliminador de prefijo de atributo elimina cuatro prefijos fijos de los nombres de los atributos, en este orden: `message.`, `attributes.`, `log.` y `kubernetes.`. Cada prefijo de la lista se aplica como máximo una vez, en orden. Un nombre que comienza con varios prefijos, por ejemplo, `message.kubernetes.pod.name`, pierde cada prefijo coincidente, uno a la vez, y se convierte en `pod.name`.
+
+El efecto más común es deshacer el prefijo `message.` que introduce el mensaje Flatten JSON. Sin él, cada atributo extraído mantendría su prefijo —por ejemplo, `message.level`, `message.timestamp`. Esto causaría varios problemas:
+
+* Las condiciones de enrutamiento de configuración se ejecutan antes de cualquier regla integrada, por lo que no pueden coincidir con los campos analizados de un mensaje JSON, con o sin esta regla.
+* Las condiciones de enrutamiento de partición que coinciden en `level` dejarían de funcionar silenciosamente —el atributo seguiría siendo `message.level`, por lo que la condición nunca coincidiría.
+* La UI de logs dejaría de funcionar correctamente para esos logs.
+* Logs en el contexto dejaría de funcionar porque espera los atributos con sus nombres estándar.
+
+El eliminador de prefijos de atributo restaura los nombres canónicos:
+
+| Antes                 | Después     |
+| --------------------- | ----------- |
+| `message.level`       | `level`     |
+| `message.timestamp`   | `timestamp` |
+| `message.message`     | `message`   |
+| `log.source`          | `source`    |
+| `kubernetes.pod.name` | `pod.name`  |
+
+`log.source` se establece mediante la regla Logs-In-Context para logs del agente de infraestructura y se renombra a `source` aquí.
+
+<Callout variant="important">
+Si dos atributos produjeran el mismo nombre después de eliminar el prefijo (por ejemplo, tanto `message.level` como `attributes.level` se reducen a `level`), prevalece el atributo cuyo prefijo aparezca antes en la lista y se descarta el otro. Después de eliminar el prefijo, si el nombre del atributo resultante coincide con un atributo existente con un valor escalar, el atributo existente se descarta y el valor sin prefijo toma su lugar. Si el atributo existente contiene datos estructurados (un mapa o una lista), el atributo sin prefijo se descarta en su lugar y se mantiene el valor existente.
+
+Esta regla se aplica a todos los atributos con estos prefijos, no solo a los que produce el análisis JSON, incluidos los atributos estándar de OpenTelemetry, como `log.file.path`, que se convierte en `file.path`. Si escribe condiciones de partición para estos atributos, use los nombres sin prefijos.
+</Callout>
+
+<Callout variant="important">
+El eliminador de prefijos de atributo requiere <DNT>gateway</DNT> en su versión 3.2.0 o posterior. Las configuraciones desplegadas en una versión <DNT>gateway</DNT> anterior ejecutan las otras nueve reglas integradas, pero no esta.
+</Callout>
+
+## Patrones Grok integrados [#grok-patterns]
+
+La regla de patrones Grok integrados extrae campos estructurados de formatos de log comunes automáticamente. Para usarla, establezca un atributo `logtype` en los logs antes de que lleguen al gateway. El gateway lee el atributo y aplica el patrón Grok coincidente al cuerpo del log, y agrega los campos extraídos como atributos.
+
+Valores de `logtype` admitidos:
+
+* `apache`
+* `apache_error`
+* `nginx`
+* `nginx-error`
+* `alb`
+* `elb`
+* `cloudfront-web`
+* `iis_w3c`
+* `linux_messages`
+* `ktranslate-health`
+* `aws-flowlogs-nr-v1`
+
+Los logs sin un `logtype` coincidente pasan sin cambios.
+
+Para obtener instrucciones sobre cómo configurar `logtype` en reenviadores de logs comunes (agente de infraestructura, Fluent Bit, Fluentd, Logstash), consulte [Reglas de análisis de logs integradas](/docs/logs/ui-data/built-log-parsing-rules). Tenga en cuenta que los nombres de los campos extraídos por el gateway pueden diferir ligeramente de los documentados en esa página.
+
+## Validar longitud de la clave del atributo [#validate-attribute-key-length]
+
+Esta regla descarta cualquier atributo cuyo nombre supere los 255 bytes, esté vacío o contenga caracteres de control, y registra el motivo en `newrelic.logs.metadata` — `attributeNameTooLong`, `attributeNameEmpty` o `attributeNameInvalidCharacters`. Si un registro ya tiene un mapa `newrelic.logs.metadata`, los indicadores de motivo se fusionan en este.
+
+En las tablas federadas, `newrelic.logs.metadata` se almacena como una columna de cadena JSON, por lo que se realiza la consulta con `jparse`. Para encontrar registros con atributos descartados, ejecute:
+
+```sql
+SELECT count(*)
+FROM Log_federated
+WHERE jparse(`newrelic.logs.metadata`, 'attributeNameTooLong') IS NOT NULL
+SINCE 1 day ago
+```
+
+Reemplace `attributeNameTooLong` por `attributeNameEmpty` o `attributeNameInvalidCharacters` para encontrar registros descartados por otros motivos. La columna aparece en los resultados de la consulta después de que llega el primer registro con un atributo descartado.
+
+## Artículos relacionados [#related-articles]
+
+<DocTiles>
+<DocTile title="Analizar y ofuscar datos de Federated Logs" path="/docs/logs/federated-logs/parse-and-obfuscate">
+Agregue reglas de análisis y reglas de ofuscación personalizadas usando OTTL en el gateway.
+</DocTile>
+
+<DocTile title="Resolución de problemas de logs federados" path="/docs/logs/federated-logs/troubleshooting">
+Diagnostique y resuelva problemas comunes, incluidos los errores de enrutamiento y los logs faltantes.
+</DocTile>
+</DocTiles>
