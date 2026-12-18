@@ -1,7 +1,7 @@
 ---
 title: Evaluations
 metaDescription: 'Enable managed evaluators, set score ranges, view results, and turn off evaluations for an entity in Advanced AI Observability.'
-freshnessValidatedDate: 2026-11-27
+freshnessValidatedDate: 2026-12-18
 ---
 
 <Callout title="Preview">
@@ -18,10 +18,10 @@ Advanced AI Observability supports three types of evaluators. These differ in wh
 | --- | --- | --- | --- |
 | **What it is** | Built-in metrics such as Bias, Toxicity, PII Leakage, Prompt Injection, Jailbreak, Answer Relevancy, Faithfulness, Contextual Relevancy | Your own judge prompt and rating system | Scores computed by your own systems |
 | **Judge model** | New Relic | Your [model provider](/docs/ai-monitoring/advanced-ai-observability/model-providers) | Your own systems |
-| **Setup** | Turn on metrics in <DNT>**AI Monitoring > Settings**</DNT> ([enable evaluations](#enable)) | Add an evaluator in <DNT>**AI Monitoring > Settings**</DNT> ([custom evaluators](/docs/ai-monitoring/advanced-ai-observability/custom-evaluators)) | Send an `LlmMessageCustomAnalysis` event ([external evaluations](#external-evaluation)) |
-| **Where results appear** | <DNT>**Quality Metrics**</DNT> tab | Evaluation results ([view results](#view-results)) | <DNT>**Custom Evaluations**</DNT> tab |
+| **Setup** | Turn on metrics in <DNT>**AI Monitoring > Settings**</DNT> ([enable evaluations](#enable)) | Add an evaluator in <DNT>**AI Monitoring > Settings**</DNT> ([custom evaluators](/docs/ai-monitoring/advanced-ai-observability/custom-evaluators)) | Send an `AiEvaluation` event with `evaluationSource` set to `EXTERNAL` ([external evaluations](#external-evaluation)) |
+| **Where results appear** | <DNT>**Quality Metrics**</DNT> tab | Evaluation results ([view results](#view-results)) | <DNT>**External evaluations**</DNT> section of the <DNT>**Quality Metrics**</DNT> tab |
 
-Managed evaluators are provided by New Relic. Custom evaluators work the same way, except you create them: you define the judge prompt, the judge model, and the rating system, and New Relic runs the evaluator against your data, either on production traffic or in the [playground](/docs/ai-monitoring/advanced-ai-observability/playground). With external evaluators, you run evaluations yourself with your own tools and algorithms, then send the results to New Relic as custom events so you can see them in New Relic.
+Managed evaluators are provided by New Relic. Custom evaluators work the same way, except you create them: you define the judge prompt, the judge model, and the rating system, and New Relic runs the evaluator against your data, either on production traffic or in the [playground](/docs/ai-monitoring/advanced-ai-observability/playground). With external evaluators, you run evaluations yourself with your own tools and algorithms, then send the results to New Relic as `AiEvaluation` events, the same event type that managed and custom evaluators write.
 
 Evaluations are part of [Advanced AI Observability](/docs/ai-monitoring/advanced-ai-observability/get-started), which is in public preview. To get access, see [Get access](/docs/ai-monitoring/advanced-ai-observability/get-started#get-access). For billing, see [Usage and billing](/docs/ai-monitoring/advanced-ai-observability/get-started#billing).
 
@@ -214,17 +214,30 @@ Click <DNT>**See details**</DNT> on a metric card to see the flagged messages be
 
 ## Send external evaluation results [#external-evaluation]
 
-If you evaluate messages with your own framework or judge models, use your APM agent's custom event API to report them as an `LlmMessageCustomAnalysis` custom event. Include these attributes:
+If you evaluate messages with your own framework or judge models, send each result to New Relic as an `AiEvaluation` event. Set `evaluationSource` to `EXTERNAL` so New Relic shows the result as an external evaluation. New Relic doesn't compute or change anything about these results. It displays the verdict and score you send.
 
-- `trace.id`: Links the result to the AI trace
-- `appName` (or `entityGuid`): Attaches the result to the AI entity
-- `name`: Sets the name of your evaluation
-- `score`: Records your score
-- `threshold`: Records your threshold
-- `flagged`: Set to `true` if the message failed your evaluation
-- `span.id`: Optional. Links the result to a span
+Include these attributes:
 
-Set `appName` (or `entityGuid`) and `trace.id` on the event yourself. Apps instrumented only with OTel can send the event with the [Event API](/docs/data-apis/ingest-apis/event-api/introduction-event-api/), setting those attributes themselves.
+| Attribute | Required | Description |
+| --- | --- | --- |
+| `eventType` | Required | `AiEvaluation`. With the APM agent's custom event API, this is the event type you pass, not an attribute. |
+| `evaluationSource` | Required | `EXTERNAL`. Without it, the result is treated as a New Relic evaluation and shows up as a custom evaluator. |
+| `metricName` | Required | The name of your evaluation, for example `Classification.Negative`. Each name gets its own card. |
+| `verdict` | Required | `FAILED` if the message failed your evaluation, otherwise `PASSED`. Results with `FAILED` count as findings. |
+| `score` | Required | Your numeric score. |
+| `trace.id` | Required | Links the result to the AI trace. |
+| `entityGuid` | Required | The GUID of the AI entity the evaluated message belongs to. |
+| `timestamp` | Required | The time of the evaluation. The APM agent sets this for you. |
+| `threshold` | Optional | Your pass/fail cutoff. It's shown for reference only. `verdict` decides whether a result is a finding. |
+| `appName` | Recommended | The name of the evaluated application, shown in findings. |
+| `evaluatorReason` | Optional | Your explanation for the verdict, shown in the finding detail. |
+| `responseModel` | Optional | The LLM model whose response you evaluated, shown in findings. |
+| `role` | Optional | The role of the evaluated message, `user` or `assistant`. |
+| `span.id` | Optional | Links the result to a span. |
+
+### Send results from your APM agent [#external-evaluation-agent]
+
+Use your APM agent's custom event API when you evaluate messages in the same application that produced them. The agent sets `entityGuid` and `appName` to the sending application, so use the [Event API](#external-evaluation-event-api) instead if you evaluate messages from another application.
 
 This Python example records a result with the New Relic Python agent:
 
@@ -232,30 +245,80 @@ This Python example records a result with the New Relic Python agent:
 import newrelic.agent
 
 newrelic.agent.record_custom_event(
-    "LlmMessageCustomAnalysis",
+    "AiEvaluation",
     {
-        "name": "Classification.Negative",
+        "evaluationSource": "EXTERNAL",
+        "metricName": "Classification.Negative",
+        "verdict": "FAILED",
         "score": 0.6,
         "threshold": 0.5,
-        "flagged": True,
-        "appName": "my-llm-app",
+        "evaluatorReason": "The response contains negative sentiment toward the user.",
+        "responseModel": "gpt-4o",
         "trace.id": newrelic.agent.current_trace_id(),
         "span.id": newrelic.agent.current_span_id(),
     },
 )
 ```
 
-Results appear in <DNT>**AI Monitoring > LLM Evaluation**</DNT> on the <DNT>**Custom Evaluations**</DNT> tab, matched by `appName` or `entityGuid`, not on <DNT>**Quality Metrics**</DNT>. You can query and alert on them like any event:
+### Send results with the Event API [#external-evaluation-event-api]
 
-```sql
-SELECT count(*) FROM LlmMessageCustomAnalysis WHERE flagged = true FACET name SINCE 1 day ago
+Use the [Event API](/docs/data-apis/ingest-apis/event-api/introduction-event-api/) when you evaluate messages outside the application that produced them, for example in a batch job, or when your app is instrumented only with OpenTelemetry. Set `entityGuid`, `appName`, `trace.id`, and `timestamp` yourself:
+
+```shell
+gzip -c << 'JSON' | curl -X POST \
+  -H "Content-Type: application/json" \
+  -H "Api-Key: $NEW_RELIC_LICENSE_KEY" \
+  -H "Content-Encoding: gzip" \
+  "https://insights-collector.newrelic.com/v1/accounts/$NEW_RELIC_ACCOUNT_ID/events" \
+  --data-binary @-
+[
+  {
+    "eventType": "AiEvaluation",
+    "evaluationSource": "EXTERNAL",
+    "metricName": "Classification.Negative",
+    "verdict": "FAILED",
+    "score": 0.6,
+    "threshold": 0.5,
+    "entityGuid": "YOUR_AI_ENTITY_GUID",
+    "appName": "my-llm-app",
+    "trace.id": "YOUR_TRACE_ID",
+    "timestamp": 1797486787
+  }
+]
+JSON
 ```
 
-<img
-  title="Custom Evaluations tab showing results sent with LlmMessageCustomAnalysis"
-  alt="Custom Evaluations tab showing results sent with LlmMessageCustomAnalysis"
-  src="/images/ai-quality-evaluation_screenshot-full_external-evaluations.png"
-/>
+### View external evaluation results [#external-evaluation-results]
+
+Results appear in <DNT>**AI Monitoring > LLM Evaluation**</DNT> on the <DNT>**Quality Metrics**</DNT> tab, in the <DNT>**External evaluations**</DNT> section below <DNT>**Custom evaluations**</DNT>. Each `metricName` gets a card with the same violation rate, trend, and findings as managed and custom evaluators. Click a finding to open its AI trace. External evaluation cards are read-only, because New Relic doesn't run these evaluators.
+
+To show the prompt and response for a finding, New Relic matches `trace.id` to the AI Monitoring data for that trace. If the trace has no AI Monitoring data, the finding shows your result without the prompt and response.
+
+In the <DNT>**Evals**</DNT> tab of an AI trace, external results show an <DNT>**External**</DNT> badge next to the evaluator name.
+
+To query only your external results, filter on `evaluationSource`:
+
+```sql
+SELECT count(*) FROM AiEvaluation WHERE evaluationSource = 'EXTERNAL' AND verdict = 'FAILED' FACET metricName SINCE 1 day ago
+```
+
+For more queries and alerts, see [Query and alert on results](/docs/ai-monitoring/advanced-ai-observability/query-and-alert).
+
+### Move from `LlmMessageCustomAnalysis` [#migrate-custom-analysis]
+
+Earlier versions of this feature used the `LlmMessageCustomAnalysis` custom event and showed results on a separate <DNT>**Custom Evaluations**</DNT> tab. That tab has been replaced by the <DNT>**External evaluations**</DNT> section. Results you've already sent as `LlmMessageCustomAnalysis` still appear in that section, so nothing stops working when you switch. We recommend sending `AiEvaluation` events instead. Support for `LlmMessageCustomAnalysis` will be removed in a future release, and its results will no longer appear in New Relic.
+
+`AiEvaluation` results also show the model, role, and reason in findings, and the model filter applies to them. `LlmMessageCustomAnalysis` results don't have these.
+
+To switch, change the event type to `AiEvaluation`, add `evaluationSource` set to `EXTERNAL`, and rename these attributes:
+
+| `LlmMessageCustomAnalysis` | `AiEvaluation` |
+| --- | --- |
+| `name` | `metricName` |
+| `flagged` set to `true` | `verdict` set to `FAILED` |
+| `flagged` set to `false` | `verdict` set to `PASSED` |
+
+`score`, `threshold`, `trace.id`, `span.id`, `entityGuid`, and `appName` keep the same names. If you send the same result as both events while you switch, it's counted once.
 
 ## Next steps
 
