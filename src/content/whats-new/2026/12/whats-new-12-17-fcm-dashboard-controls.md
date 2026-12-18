@@ -33,7 +33,7 @@ Go to  **Administration > Feature Control** and open the **Dashboards** feature:
 
 ![The Share dashboard dialog with the password toggle locked on. A tooltip next to the toggle reads: Your links must be password protected in this account.](/images/share-dashboard-password-enforced.webp "The Share dashboard dialog with the password toggle locked on. A tooltip next to the toggle reads: Your links must be password protected in this account.")
 
-<figcaption>When an admin requires a password, the **Protect with a password** toggle in **Share dashboard** stays on and can't be turned off. Hover the info icon to see why.</figcaption>
+<figcaption>When an admin requires a password, the <strong>Protect with a password</strong> toggle in <strong>Share dashboard</strong> stays on and can't be turned off. Hover the info icon to see why.</figcaption>
 
 
 ## Before you turn them on
@@ -45,6 +45,6 @@ Go to  **Administration > Feature Control** and open the **Dashboards** feature:
 
 ![The Dashboards feature in Feature Control, with the Dashboard and Chart Snapshot Export and Enforce password authorization for public dashboards options.](/images/fcm-dashboards-feature.webp "The Dashboards feature in Feature Control, with both options.")
 
-<figcaption>In **Administration > Feature Control**, open the **Dashboards** feature to set both options for each account.</figcaption>
+<figcaption>In <strong>Administration > Feature Control</strong>, open the <strong>Dashboards</strong> feature to set both options for each account.</figcaption>
 
 [**Learn more**](https://docs.newrelic.com/docs/accounts/accounts-billing/new-relic-one-user-management/feature-control-manager/) about Feature Control Manager.
