@@ -13,6 +13,8 @@ const unified = require('unified');
 const remarkParse = require('remark-parse');
 const remarkMdx = require('remark-mdx');
 const remarkMdxjs = require('remark-mdxjs');
+const remarkMath = require('remark-math');
+const visit = require('unist-util-visit');
 const { frontmatter } = require('../../../scripts/utils/frontmatter');
 const {
   installConfigToMarkdown,
@@ -20,10 +22,17 @@ const {
 } = require('../lib/helpers');
 
 const ROOT = path.join(__dirname, '../../..');
-// createMdxAstCompiler's parsers (remark-parse, remark-mdx, remark-mdxjs;
-// src/install has no footnotes), built directly so this also runs on
-// @mdx-js/mdx 2 (Gatsby 5), which dropped createMdxAstCompiler.
-const mdxParser = unified().use(remarkParse).use(remarkMdx).use(remarkMdxjs);
+// The mdxAST gatsby-plugin-mdx 3 hands the plugin (utils/gen-mdx.js): the
+// parsers of createMdxAstCompiler (remark-parse, remark-mdx, remark-mdxjs;
+// src/install has no footnotes) plus the site's remarkPlugins (remark-math,
+// gatsby-config.js), over the body with `export const _frontmatter`
+// appended. Built directly so this also runs on @mdx-js/mdx 2 (Gatsby 5),
+// which dropped createMdxAstCompiler.
+const mdxParser = unified()
+  .use(remarkParse)
+  .use(remarkMdx)
+  .use(remarkMdxjs)
+  .use(remarkMath);
 const CONFIG_DIR = path.join(ROOT, 'src/install/config');
 
 const mdxOf = (filePath) => {
@@ -32,7 +41,9 @@ const mdxOf = (filePath) => {
   const { attributes, body } = frontmatter(fs.readFileSync(file, 'utf8'));
   return {
     frontmatter: attributes,
-    mdxAST: mdxParser.parse(body),
+    mdxAST: mdxParser.parse(
+      `${body}\n\nexport const _frontmatter = ${JSON.stringify(attributes)}`
+    ),
   };
 };
 
@@ -271,5 +282,25 @@ test.each(configs)(
         }));
       expect({ answers, steps: actual }).toEqual({ answers, steps: expected });
     }
+  }
+);
+
+test.each(configs)(
+  '%s: the .md has no leaked MDX export, stray code fence or relative link',
+  (file) => {
+    const md = installConfigToMarkdown(
+      loadConfig(file),
+      'https://docs.newrelic.com'
+    );
+    const found = { esm: [], fences: [], relative: [] };
+    visit(unified().use(remarkParse).parse(md), (n) => {
+      if (n.type === 'text' && n.value.includes('export const'))
+        found.esm.push(n.value);
+      if (n.type === 'code' && /^\s*```/m.test(n.value))
+        found.fences.push(n.value);
+      if (n.type === 'link' && /^\/(?!\/)/.test(n.url))
+        found.relative.push(n.url);
+    });
+    expect(found).toEqual({ esm: [], fences: [], relative: [] });
   }
 );

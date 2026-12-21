@@ -1436,6 +1436,65 @@ test('generateLlmsTxt links to a hub instead of enumerating its pages, regardles
   expect(content).toContain('[License types](https://docs.newrelic.com/docs/licenses/license-types.md)');
 });
 
+test('drops the `_frontmatter` export even when it is all an empty body parses to', () => {
+  // gatsby-plugin-mdx 3 appends `export const _frontmatter = {...}` to every
+  // body. When it was the root's only child, remove()'s default cascade
+  // left it in place and it was printed as text.
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'export',
+        value: 'export const _frontmatter = {"headingText":"Install"}',
+      },
+    ],
+  });
+
+  expect(markdown).not.toContain('_frontmatter');
+});
+
+test('splits a code block that swallowed its closing fence, like the page does', () => {
+  // The next.8 parser keeps a fence indented inside JSX (a Collapser, say)
+  // in the code value, along with whatever follows it. Unfixed, this
+  // printed as a ```` block with a literal ``` line inside.
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'code',
+        lang: 'sh',
+        value: 'pip install newrelic\n```\n\nWe recommend pip.',
+      },
+    ],
+  });
+
+  expect(markdown).toBe(
+    '```sh\npip install newrelic\n```\n\nWe recommend pip.\n'
+  );
+});
+
+test('makes every root-relative link absolute, not only /docs/ ones', () => {
+  const link = (url) => ({
+    type: 'paragraph',
+    children: [{ type: 'link', url, children: [{ type: 'text', value: 'x' }] }],
+  });
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      link('/install/java'),
+      link('/attribute-dictionary/?event=Span'),
+      link('//www.apache.org/licenses/'),
+    ],
+  });
+
+  expect(markdown).toContain('(https://docs.newrelic.com/install/java)');
+  expect(markdown).toContain(
+    '(https://docs.newrelic.com/attribute-dictionary/?event=Span)'
+  );
+  // protocol-relative: another host, left alone
+  expect(markdown).toContain('(//www.apache.org/licenses/)');
+});
+
 test('installConfigToMarkdown flattens every install-page branch with its condition', () => {
   const para = (text) => ({ type: 'root', children: [{ type: 'paragraph', children: [{ type: 'text', value: text }] }] });
   const frag = (headingText, text, extra = {}) => ({ frontmatter: { headingText, componentType: 'default', ...extra }, mdxAST: para(text) });
