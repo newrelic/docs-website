@@ -710,7 +710,8 @@ const mdxToCleanMarkdown = (mdxAST, minDepth) => {
   fixFencedCodeBlocks({ markdownAST: ast });
   if (minDepth) {
     const shallowest = shallowestHeadingDepth(ast.children);
-    if (shallowest < minDepth) shiftHeadings(ast.children, minDepth - shallowest);
+    if (shallowest < minDepth)
+      shiftHeadings(ast.children, minDepth - shallowest);
   }
 
   // Remove import and export statements. cascade: false, or remove() leaves
@@ -1053,7 +1054,12 @@ const buildWhatsNewHubs = (pages, siteUrl) => {
  * nested hub - when present, that category renders one link to the hub
  * instead of enumerating every page in it.
  */
-const generateLlmsTxt = (categorizedPages, siteUrl, hubIndexes = {}, installGuides = []) => {
+const generateLlmsTxt = (
+  categorizedPages,
+  siteUrl,
+  hubIndexes = {},
+  installGuides = []
+) => {
   let content = '# New Relic Documentation\n\n';
   content += '> Documentation for New Relic\'s observability platform.\n\n';
   content += 'This file provides clean markdown versions of all documentation pages for AI tools and LLM-powered assistants.\n\n';

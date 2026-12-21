@@ -252,10 +252,21 @@ ${cleanMarkdown}`;
     const categorizedPages = categorizePages(processedPages);
 
     // Generate llms.txt index
-    const llmsTxtContent = generateLlmsTxt(categorizedPages, siteUrl, {
-      'Release notes': { url: releaseNotesHubs.indexUrl, count: releaseNotesHubs.count },
-      "What's new?": { url: whatsNewHubs.indexUrl, count: whatsNewHubs.count },
-    }, installGuides);
+    const llmsTxtContent = generateLlmsTxt(
+      categorizedPages,
+      siteUrl,
+      {
+        'Release notes': {
+          url: releaseNotesHubs.indexUrl,
+          count: releaseNotesHubs.count,
+        },
+        "What's new?": {
+          url: whatsNewHubs.indexUrl,
+          count: whatsNewHubs.count,
+        },
+      },
+      installGuides
+    );
     const llmsTxtPath = path.join(publicDir, 'llms.txt');
     writeTextFile(llmsTxtPath, llmsTxtContent);
 

@@ -1502,24 +1502,83 @@ test('makes every root-relative link absolute, not only /docs/ ones', () => {
 });
 
 test('installConfigToMarkdown flattens every install-page branch with its condition', () => {
-  const para = (text) => ({ type: 'root', children: [{ type: 'paragraph', children: [{ type: 'text', value: text }] }] });
-  const frag = (headingText, text, extra = {}) => ({ frontmatter: { headingText, componentType: 'default', ...extra }, mdxAST: para(text) });
-  const when = (optionType, ...values) => ({ optionType, options: values.map((value) => ({ value })) });
+  const para = (text) => ({
+    type: 'root',
+    children: [
+      { type: 'paragraph', children: [{ type: 'text', value: text }] },
+    ],
+  });
+  const frag = (headingText, text, extra = {}) => ({
+    frontmatter: { headingText, componentType: 'default', ...extra },
+    mdxAST: para(text),
+  });
+  const when = (optionType, ...values) => ({
+    optionType,
+    options: values.map((value) => ({ value })),
+  });
   const config = {
     agentName: 'F5',
     title: 'Install F5',
     appInfo: [
-      { optionType: 'os', label: '', placeholder: 'Make a selection:', options: [{ value: 'linux', displayName: 'Linux' }, { value: 'win', displayName: 'Windows' }] },
+      {
+        optionType: 'os',
+        label: '',
+        placeholder: 'Make a selection:',
+        options: [
+          { value: 'linux', displayName: 'Linux' },
+          { value: 'win', displayName: 'Windows' },
+        ],
+      },
     ],
     steps: [
-      { filePath: 'ask-os', mdx: { frontmatter: { headingText: 'Which OS?', componentType: 'appInfoConfigOption', optionType: 'os' } } },
+      {
+        filePath: 'ask-os',
+        mdx: {
+          frontmatter: {
+            headingText: 'Which OS?',
+            componentType: 'appInfoConfigOption',
+            optionType: 'os',
+          },
+        },
+      },
       // conditional step, shown for any answer
-      { filePath: 'dl', mdx: frag('Download', 'download body'), overrides: [{ isConditionalStep: true, selectedOptions: [when('os', 'linux', 'win')] }] },
+      {
+        filePath: 'dl',
+        mdx: frag('Download', 'download body'),
+        overrides: [
+          {
+            isConditionalStep: true,
+            selectedOptions: [when('os', 'linux', 'win')],
+          },
+        ],
+      },
       // same fragment repeated per answer -> one merged section
-      { filePath: 'cfg', mdx: frag('Configure', 'cfg body'), overrides: [{ isConditionalStep: true, selectedOptions: [when('os', 'linux')] }] },
-      { filePath: 'cfg', mdx: frag('Configure', 'cfg body'), overrides: [{ isConditionalStep: true, selectedOptions: [when('os', 'win')] }] },
+      {
+        filePath: 'cfg',
+        mdx: frag('Configure', 'cfg body'),
+        overrides: [
+          { isConditionalStep: true, selectedOptions: [when('os', 'linux')] },
+        ],
+      },
+      {
+        filePath: 'cfg',
+        mdx: frag('Configure', 'cfg body'),
+        overrides: [
+          { isConditionalStep: true, selectedOptions: [when('os', 'win')] },
+        ],
+      },
       // non-conditional override replaces content; the default is the fallback
-      { filePath: 'run', mdx: frag('Run', 'default run'), overrides: [{ filePath: 'run-win', mdx: frag('Run on Windows', 'win run'), selectedOptions: [when('os', 'win')] }] },
+      {
+        filePath: 'run',
+        mdx: frag('Run', 'default run'),
+        overrides: [
+          {
+            filePath: 'run-win',
+            mdx: frag('Run on Windows', 'win run'),
+            selectedOptions: [when('os', 'win')],
+          },
+        ],
+      },
     ],
   };
 
@@ -1527,13 +1586,26 @@ test('installConfigToMarkdown flattens every install-page branch with its condit
 
   expect(md).toContain('source: https://docs.newrelic.com/install/f5\n');
   expect(md).toContain('Answer [Which OS?] with one of:\n\n- Linux\n- Windows');
-  expect(md).toMatch(/## Step 2: Download\n\n\*\*Applies when:\*\* \[Which OS\?\] is any answer/);
+  expect(md).toMatch(
+    /## Step 2: Download\n\n\*\*Applies when:\*\* \[Which OS\?\] is any answer/
+  );
   expect(md.match(/cfg body/g)).toHaveLength(1);
-  expect(md).toContain('**Applies when:** ([Which OS?] is "Linux") OR ([Which OS?] is "Windows")');
-  expect(md).toMatch(/## Step 4: Run on Windows\n\n\*\*Applies when:\*\* \[Which OS\?\] is "Windows"/);
-  expect(md).toContain('## Step 5: Run\n\n**Applies when:** [Which OS?] is "Linux", or is not answered');
-  expect(generateLlmsTxt({}, 'https://docs.newrelic.com', {}, [{ title: 'Install F5', agentName: 'F5' }]))
-    .toContain('## Install guides\n\n- [Install F5](https://docs.newrelic.com/install/f5.md)');
+  expect(md).toContain(
+    '**Applies when:** ([Which OS?] is "Linux") OR ([Which OS?] is "Windows")'
+  );
+  expect(md).toMatch(
+    /## Step 4: Run on Windows\n\n\*\*Applies when:\*\* \[Which OS\?\] is "Windows"/
+  );
+  expect(md).toContain(
+    '## Step 5: Run\n\n**Applies when:** [Which OS?] is "Linux", or is not answered'
+  );
+  expect(
+    generateLlmsTxt({}, 'https://docs.newrelic.com', {}, [
+      { title: 'Install F5', agentName: 'F5' },
+    ])
+  ).toContain(
+    '## Install guides\n\n- [Install F5](https://docs.newrelic.com/install/f5.md)'
+  );
 });
 
 test('generateLlmsTxt lists install guides first, sorted by title', () => {
