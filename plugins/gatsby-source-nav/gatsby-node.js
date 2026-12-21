@@ -51,7 +51,8 @@ exports.createResolvers = ({ createResolvers, createNodeId }) => {
 
           switch (true) {
             case slug.startsWith('/docs/agile-handbook') ||
-              slug.startsWith('/docs/style-guide'):
+              slug.startsWith('/docs/style-guide') ||
+              slug.startsWith('/docs/kb'):
               return createSubNav(utils);
 
             default:
