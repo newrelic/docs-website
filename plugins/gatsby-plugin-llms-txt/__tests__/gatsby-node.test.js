@@ -26,12 +26,18 @@ const {
 // generator a real build uses, so these tests keep exercising real nav
 // data (the same real category names/prefixes the plugin runs against in
 // production) rather than a hand-typed fixture that could drift from it.
+// Only remove it if we made it: a build running in the same tree needs its
+// own copy until onPostBuild.
+const GENERATED_NAV = path.join(process.cwd(), 'src/nav/generatedNav.yml');
+let createdNav = false;
+
 beforeAll(() => {
+  createdNav = !fs.existsSync(GENERATED_NAV);
   createSingleNav();
 });
 
 afterAll(() => {
-  fs.rmSync(path.join(process.cwd(), 'src/nav/generatedNav.yml'), { force: true });
+  if (createdNav) fs.rmSync(GENERATED_NAV, { force: true });
 });
 
 const CALLOUT = {
