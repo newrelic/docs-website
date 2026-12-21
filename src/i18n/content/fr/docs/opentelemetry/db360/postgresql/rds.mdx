@@ -80,8 +80,10 @@ Installez le NRDOT Collector sur un système qui peut se connecter à votre inst
 <Step>
 ## Configurer l&apos;utilisateur de la base de données et les autorisations [#database-user]
 
-Créez un utilisateur de monitoring avec les privilèges nécessaires pour votre instance PostgreSQL RDS.
+Créez un utilisateur de monitoring avec les privilèges nécessaires pour votre instance RDS PostgreSQL. Choisissez la méthode d&apos;authentification qui convient à votre environnement :
 
+<CollapserGroup>
+<Collapser title="Authentification par mot de passe" id="password-auth">
 **Pour créer l&apos;utilisateur de monitoring et les autorisations :**
 
 1. Connectez-vous à votre instance RDS en tant qu&apos;utilisateur principal :
@@ -140,6 +142,100 @@ CREATE USER <YOUR_DB_USERNAME> WITH LOGIN PASSWORD '<YOUR_DB_PASSWORD>';
   ```
 
   Si chaque commande se termine sans erreur, l’utilisateur de monitoring, l’hôte et le port sont tous corrects.
+</Collapser>
+
+<Collapser title="Authentification de base de données IAM" id="iam-auth">
+Comme alternative à un mot de passe statique, l’utilisateur de monitoring peut s’authentifier à l’aide d’un jeton d’authentification de base de données AWS IAM à courte durée de vie.
+
+**Pour créer l&apos;utilisateur de monitoring et les autorisations :**
+
+1. Activez l’authentification de base de données IAM sur l’instance RDS :
+
+```bash
+aws rds modify-db-instance \
+  --db-instance-identifier <YOUR_DB_INSTANCE_ID> \
+  --enable-iam-database-authentication \
+  --apply-immediately
+```
+
+2. Connectez-vous à votre instance RDS en tant qu&apos;utilisateur principal :
+
+```shell
+psql --host=<YOUR_RDS_ENDPOINT> --dbname=postgres --port=5432 --username=<YOUR_MASTER_USERNAME>
+```
+
+3. Créez l&apos;utilisateur de monitoring et accordez le rôle `rds_iam` :
+
+```sql
+CREATE USER <YOUR_DB_USERNAME> WITH LOGIN;
+GRANT rds_iam TO <YOUR_DB_USERNAME>;
+```
+
+4. Accordez l’appartenance au rôle d’utilisateur de monitoring selon les besoins :
+
+   * Si vous utilisez PostgreSQL 15 ou une version ultérieure, attribuez le rôle pour hériter des privilèges :
+
+     ```sql
+     ALTER ROLE <YOUR_DB_USERNAME> INHERIT;
+     ```
+
+     <Callout variant="tip">
+     Si vous utilisez PostgreSQL 14, l&apos;utilisateur de monitoring hérite des privilèges par défaut, vous pouvez donc ignorer cette étape.
+     </Callout>
+
+   * Créez le schéma et les autorisations suivants dans chaque base de données que vous souhaitez monitorer :
+
+     ```sql
+     CREATE SCHEMA IF NOT EXISTS otel;
+     GRANT USAGE ON SCHEMA otel TO <YOUR_DB_USERNAME>;
+     GRANT USAGE ON SCHEMA public TO <YOUR_DB_USERNAME>;
+     GRANT SELECT ON ALL TABLES IN SCHEMA public TO <YOUR_DB_USERNAME>;
+     GRANT pg_monitor TO <YOUR_DB_USERNAME>;
+     CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+     ```
+
+   * (Facultatif) Pour collecter les métriques vectorielles, créez l&apos;extension `pgvector` dans chaque base de données :
+
+     ```sql
+     CREATE EXTENSION IF NOT EXISTS vector;
+     ```
+
+     Les fonctions de distance `l1`, `hamming` et `jaccard` nécessitent la version `0.7.0` ou supérieure de `pgvector`.
+
+5. Accordez l&apos;autorisation IAM pour vous connecter :
+
+Attachez une politique à l’identité AWS du collecteur (profil d’instances EC2, rôle de tâche ECS ou IRSA) :
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "rds-db:connect",
+      "Resource": "arn:aws:rds-db:<YOUR_AWS_REGION>:<YOUR_ACCOUNT_ID>:dbuser:<DB_RESOURCE_ID>/<YOUR_DB_USERNAME>"
+    }
+  ]
+}
+```
+
+| Espace réservé     | Description                                                                                                                                                                                                                |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<DB_RESOURCE_ID>` | Le `DbiResourceId` de l’instance RDS (et non l’identifiant de l’instance). Obtenez-le en exécutant : `aws rds describe-db-instances --db-instance-identifier <YOUR_DB_INSTANCE_ID> --query 'DBInstances[0].DbiResourceId'` |
+
+<Callout variant="tip">
+Les modifications de politique IAM peuvent prendre quelques minutes pour se propager. Une tentative de connexion juste après avoir attaché la politique peut encore échouer avec une erreur d’accès refusé, même si la politique est déjà correctement attachée.
+</Callout>
+
+6. Activez TLS :
+
+AWS RDS/Aurora requiert SSL pour les connexions authentifiées par IAM. Définissez `tls.insecure: false` et `tls.ca_file` sur le [groupe de certificats Amazon RDS](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem).
+
+7. Activez le logging des connexions :
+
+PostgreSQL n’enregistre pas les connexions réussies dans le log par défaut. Définissez `log_connections` sur `1` dans le groupe de paramètres RDS attaché à votre instance, afin que chaque connexion du collecteur soit enregistrée. L’entrée de log n’indique pas si la connexion a utilisé l’authentification IAM ou un mot de passe.
+</Collapser>
+</CollapserGroup>
 </Step>
 
 <Step>
@@ -159,10 +255,12 @@ Cette configuration de base de référence capture les métriques essentielles. 
   sudo nano /etc/nrdot-collector/postgresql-config.yaml
 ```
 
-2. Ajoutez la configuration suivante au fichier `postgresql-config.yaml` que vous avez créé à l&apos;étape précédente :
+2. Ajoutez la configuration suivante au fichier `postgresql-config.yaml` que vous avez créé à l’étape précédente. Choisissez la méthode d’authentification que vous avez configurée à l’étape précédente :
 
+<CollapserGroup>
+<Collapser title="Authentification par mot de passe" id="password-config">
 <OtelConfig
-  inputOptions={[{"name":"host","label":"Point de terminaison RDS PostgreSQL","codeLine":3,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"Saisissez votre point de terminaison PostgreSQL RDS"},{"name":"port","label":"Port PostgreSQL","codeLine":3,"defaultValue":"5432","toolTip":"Saisissez votre numéro de port PostgreSQL. La valeur par défaut est 5432."},{"name":"username","label":"Nom d'utilisateur de base de données","codeLine":4,"defaultValue":"newrelic","toolTip":"Saisissez votre nom d'utilisateur de base de données pour l'authentification"},{"name":"database","label":"Nom de la base de données","codeLine":7,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"Saisissez le nom de la base de données que vous souhaitez monitorer"},{"name":"endpoint","label":"Point de terminaison OTLP New Relic","codeLine":59,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"Saisissez votre point de terminaison OTLP New Relic. Pour plus d’informations, consultez https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/"},{"name":"licenseKey","label":"Clé de licence New Relic","codeLine":61,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"Entrez votre clé de licence New Relic"}]}
+  inputOptions={[{"name":"host","label":"Point de terminaison RDS PostgreSQL","codeLine":3,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"Saisissez votre point de terminaison PostgreSQL RDS"},{"name":"port","label":"Port PostgreSQL","codeLine":3,"defaultValue":"5432","toolTip":"Saisissez votre numéro de port PostgreSQL. La valeur par défaut est 5432."},{"name":"username","label":"Nom d'utilisateur de base de données","codeLine":4,"defaultValue":"newrelic","toolTip":"Saisissez votre nom d'utilisateur de base de données pour l'authentification"},{"name":"database","label":"Nom de la base de données","codeLine":7,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"Saisissez le nom de la base de données que vous souhaitez monitorer"},{"name":"endpoint","label":"Point de terminaison OTLP New Relic","codeLine":57,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"Saisissez votre point de terminaison OTLP New Relic. Pour plus d’informations, consultez https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/"},{"name":"licenseKey","label":"Clé de licence New Relic","codeLine":59,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"Entrez votre clé de licence New Relic"}]}
   config={`receivers:
   nrpostgresql:
    endpoint: "<input1>:<input2>"
@@ -255,6 +353,134 @@ Cette configuration de base de référence capture les métriques essentielles. 
   tipMdx={{ body: null }}
   onChange={() => {}}
 />
+</Collapser>
+
+<Collapser title="Authentification de base de données IAM" id="iam-config">
+<OtelConfig
+  inputOptions={[{"name":"region","label":"Région AWS","codeLine":3,"defaultValue":"us-east-1","toolTip":"Saisissez la région AWS de votre instance RDS"},{"name":"host","label":"Point de terminaison RDS PostgreSQL","codeLine":6,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"Saisissez votre point de terminaison PostgreSQL RDS"},{"name":"port","label":"Port PostgreSQL","codeLine":6,"defaultValue":"5432","toolTip":"Saisissez votre numéro de port PostgreSQL. La valeur par défaut est 5432."},{"name":"username","label":"Nom d'utilisateur de base de données","codeLine":7,"defaultValue":"newrelic","toolTip":"Saisissez votre nom d'utilisateur de base de données pour l'authentification"},{"name":"database","label":"Nom de la base de données","codeLine":10,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"Saisissez le nom de la base de données que vous souhaitez monitorer"},{"name":"endpoint","label":"Point de terminaison OTLP New Relic","codeLine":64,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"Saisissez votre point de terminaison OTLP New Relic. Pour plus d’informations, consultez https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/"},{"name":"licenseKey","label":"Clé de licence New Relic","codeLine":66,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"Entrez votre clé de licence New Relic"}]}
+  config={`extensions:
+  aws_iam_db_auth:
+   region: "<input1>"
+  receivers:
+  nrpostgresql:
+   endpoint: "<input2>:<input3>"
+   username: "<input4>"
+   db_auth: aws_iam_db_auth
+   databases:
+     - <input5>
+   # top_query/query_sample scan pg_stat_statements/pg_stat_activity cluster-wide
+   # regardless of the databases list above; on RDS/Aurora, exclude reserved
+   # databases the monitoring user can never reach.
+   exclude_databases:
+     - rdsadmin
+   collection_interval: 15s
+   events:
+     db.server.top_query:
+       enabled: true
+     db.server.query_sample:
+       enabled: true
+     db.server.query_plan:
+       enabled: true
+   top_query_collection:
+     max_rows_per_query: 1000
+     top_n_query: 200
+     collection_interval: 60s
+     allowed_comment_keys: [nr_service_guid]
+   query_sample_collection:
+     max_rows_per_query: 1000
+     allowed_comment_keys: [nr_service_guid]
+   resource_attributes:
+     db.system.version:
+       enabled: true
+   # Metrics needed for the out-of-the-box dashboard but disabled by default:
+   # see "Available metrics" below for the full default-on/default-off breakdown.
+   metrics:
+     postgresql.database.locks:
+       enabled: true
+     postgresql.deadlocks:
+       enabled: true
+     postgresql.function.calls:
+       enabled: true
+     postgresql.query.conflicts:
+       enabled: true
+     postgresql.sequential_scans:
+       enabled: true
+     postgresql.temp.io:
+       enabled: true
+     postgresql.temp_files:
+       enabled: true
+   # AWS RDS/Aurora requires SSL for IAM-authenticated connections.
+   tls:
+     insecure: false
+     ca_file: <PATH_TO_RDS_CA_BUNDLE>
+  processors:
+  batch:
+  batch/metrics:
+   send_batch_size: 8192
+   send_batch_max_size: 8192
+   timeout: 10s
+  exporters:
+  otlp/newrelic:
+   endpoint: "<input6>"
+   headers:
+     api-key: "<input7>"
+   compression: gzip
+   sending_queue:
+     enabled: true
+     sizer: bytes
+     queue_size: 100_000_000
+     num_consumers: 10
+     batch:
+       sizer: bytes
+       max_size: 1_000_000
+       min_size: 0
+       flush_timeout: 5s
+   retry_on_failure:
+     enabled: true
+     initial_interval: 5s
+     max_interval: 30s
+     max_elapsed_time: 300s
+  service:
+  extensions: [aws_iam_db_auth]
+  telemetry:
+   metrics:
+     level: none
+  pipelines:
+   metrics:
+     receivers: [nrpostgresql]
+     processors: [batch/metrics]
+     exporters: [otlp/newrelic]
+   logs:
+     receivers: [nrpostgresql]
+     processors: [batch]
+     exporters: [otlp/newrelic]`}
+  fileName="postgresql-config.yaml"
+  tipMdx={{ body: null }}
+  onChange={() => {}}
+/>
+
+<Callout variant="tip">
+Téléchargez le [groupe de certificats Amazon RDS](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) et indiquez son chemin d’accès dans `ca_file`.
+</Callout>
+</Collapser>
+</CollapserGroup>
+
+### Paramètres de configuration
+
+Le tableau suivant décrit les principaux paramètres de configuration du récepteur `nrpostgresql` :
+
+| paramètres                      | Description                                                                                                                                                                                                                                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<YOUR_RDS_ENDPOINT>`           | Saisissez le nom d&apos;hôte du point de terminaison de votre instance RDS.                                                                                                                                                                                                                                |
+| `<YOUR_DB_PORT>`                | Saisissez le port de votre base de données PostgreSQL.                                                                                                                                                                                                                                                     |
+| `<YOUR_DB_USERNAME>`            | Saisissez le nom d&apos;utilisateur de votre base de données.                                                                                                                                                                                                                                              |
+| `<YOUR_DB_PASSWORD>`            | Saisissez le mot de passe de votre base de données.                                                                                                                                                                                                                                                        |
+| `<YOUR_DATABASE_NAME>`          | Saisissez le nom de la base de données que vous souhaitez monitorer.                                                                                                                                                                                                                                       |
+| `databases`                     | Liste des bases de données pour lesquelles collecter des statistiques. Par défaut : `[]` (toutes les bases de données non modèles). S’applique uniquement aux métriques. Les échantillons de requêtes et les requêtes principales ignorent cette liste et sont filtrés uniquement par `exclude_databases`. |
+| `exclude_databases`             | Bases de données exclues des statistiques, des échantillons de requêtes, et des requêtes principales. Valeur par défaut : `[]`. Utilisez ceci pour les bases de données internes de services managés (telles que `rdsadmin`) que votre utilisateur de monitoring ne peut pas atteindre.                    |
+| `<YOUR_NEWRELIC_OTLP_ENDPOINT>` | Saisissez le point de terminaison OTLP New Relic. Pour plus d&apos;informations, consultez les [points de terminaison OTLP New Relic](/docs/opentelemetry/best-practices/opentelemetry-otlp/).                                                                                                             |
+| `<YOUR_NEWRELIC_LICENSE_KEY>`   | Saisissez votre [clé de licence](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key) New Relic.                                                                                                                                                                                                  |
+| `collection_interval`           | Saisissez l&apos;intervalle entre les collectes de métriques. Valeur par défaut : `15s`.                                                                                                                                                                                                                   |
 
 <Callout variant="tip">
 Vous pouvez également :
