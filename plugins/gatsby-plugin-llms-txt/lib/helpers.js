@@ -1059,6 +1059,17 @@ const generateLlmsTxt = (categorizedPages, siteUrl, hubIndexes = {}, installGuid
   content += 'This file provides clean markdown versions of all documentation pages for AI tools and LLM-powered assistants.\n\n';
   content += `Last updated: ${new Date().toISOString().split('T')[0]}\n\n`;
 
+  // First, so an agent that truncates this (~475 KB) file still finds them.
+  if (installGuides.length) {
+    content += '## Install guides\n\n';
+    [...installGuides]
+      .sort((a, b) => a.title.localeCompare(b.title))
+      .forEach(({ title, agentName }) => {
+        content += `- [${title}](${siteUrl}${installPath(agentName)}.md)\n`;
+      });
+    content += '\n';
+  }
+
   Object.entries(categorizedPages).forEach(([category, pages]) => {
     content += `## ${category}\n\n`;
 
@@ -1075,14 +1086,6 @@ const generateLlmsTxt = (categorizedPages, siteUrl, hubIndexes = {}, installGuid
 
     content += '\n';
   });
-
-  if (installGuides.length) {
-    content += '## Install guides\n\n';
-    installGuides.forEach(({ title, agentName }) => {
-      content += `- [${title}](${siteUrl}${installPath(agentName)}.md)\n`;
-    });
-    content += '\n';
-  }
 
   return content;
 };

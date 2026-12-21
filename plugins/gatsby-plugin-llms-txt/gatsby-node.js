@@ -212,6 +212,8 @@ ${cleanMarkdown}`;
     // llms.txt under "Install guides" (see installConfigToMarkdown).
     const installGuides = [];
     for (const config of allInstallConfig.nodes) {
+      // src/install/demo is a sample for contributors, not an install guide
+      if (config.agentName === 'demo') continue;
       try {
         writeTextFile(
           path.join(publicDir, `${installPath(config.agentName)}.md`),

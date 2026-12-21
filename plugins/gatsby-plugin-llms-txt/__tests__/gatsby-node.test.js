@@ -1529,3 +1529,29 @@ test('installConfigToMarkdown flattens every install-page branch with its condit
   expect(generateLlmsTxt({}, 'https://docs.newrelic.com', {}, [{ title: 'Install F5', agentName: 'F5' }]))
     .toContain('## Install guides\n\n- [Install F5](https://docs.newrelic.com/install/f5.md)');
 });
+
+test('generateLlmsTxt lists install guides first, sorted by title', () => {
+  const content = generateLlmsTxt(
+    {
+      Licenses: [
+        { slug: '/docs/licenses/license-types', title: 'License types' },
+      ],
+    },
+    'https://docs.newrelic.com',
+    {},
+    [
+      { title: 'Install the Python agent', agentName: 'python' },
+      { title: 'Install the .NET agent', agentName: 'dotnet' },
+    ]
+  );
+
+  expect(content.match(/^## .*$/gm)).toEqual([
+    '## Install guides',
+    '## Licenses',
+  ]);
+  expect(content).toContain(
+    '## Install guides\n\n' +
+      '- [Install the .NET agent](https://docs.newrelic.com/install/dotnet.md)\n' +
+      '- [Install the Python agent](https://docs.newrelic.com/install/python.md)\n'
+  );
+});
