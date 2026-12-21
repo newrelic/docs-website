@@ -9,7 +9,10 @@
 const fs = require('fs');
 const path = require('path');
 const yaml = require('js-yaml');
-const { createMdxAstCompiler } = require('@mdx-js/mdx');
+const unified = require('unified');
+const remarkParse = require('remark-parse');
+const remarkMdx = require('remark-mdx');
+const remarkMdxjs = require('remark-mdxjs');
 const { frontmatter } = require('../../../scripts/utils/frontmatter');
 const {
   installConfigToMarkdown,
@@ -17,6 +20,10 @@ const {
 } = require('../lib/helpers');
 
 const ROOT = path.join(__dirname, '../../..');
+// createMdxAstCompiler's parsers (remark-parse, remark-mdx, remark-mdxjs;
+// src/install has no footnotes), built directly so this also runs on
+// @mdx-js/mdx 2 (Gatsby 5), which dropped createMdxAstCompiler.
+const mdxParser = unified().use(remarkParse).use(remarkMdx).use(remarkMdxjs);
 const CONFIG_DIR = path.join(ROOT, 'src/install/config');
 
 const mdxOf = (filePath) => {
@@ -25,7 +32,7 @@ const mdxOf = (filePath) => {
   const { attributes, body } = frontmatter(fs.readFileSync(file, 'utf8'));
   return {
     frontmatter: attributes,
-    mdxAST: createMdxAstCompiler({ remarkPlugins: [] }).parse(body),
+    mdxAST: mdxParser.parse(body),
   };
 };
 
