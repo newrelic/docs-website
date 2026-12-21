@@ -1,0 +1,166 @@
+---
+title: 'Find full prompts and responses in long AI messages (blobs)'
+metaDescription: 'How to read the full text of a long prompt or response that AI monitoring stores in a blob, and how to put it back together with the inline text.'
+tags:
+  - AI monitoring
+  - Explore AI data
+freshnessValidatedDate: never
+---
+
+AI prompts and responses are often longer than a single event attribute can hold. If a `LlmChatCompletionMessage` event has a long `content` value, the first part stays on the event and the rest is stored in a blob. This page explains how that works and how to read the full text with NRQL.
+
+## How long messages are stored [#how-stored]
+
+New Relic splits a long message into two pieces:
+
+<table>
+  <thead>
+    <tr>
+      <th style={{ width: "200px" }}>
+        Piece
+      </th>
+
+      <th>
+        Description
+      </th>
+    </tr>
+  </thead>
+
+  <tbody>
+    <tr>
+      <td>
+        Inline text
+      </td>
+
+      <td>
+        The first 4,096 characters stay in the `content` attribute of the `LlmChatCompletionMessage` event. You can search, filter, and chart this text like any other attribute.
+      </td>
+    </tr>
+
+    <tr>
+      <td>
+        Blob
+      </td>
+
+      <td>
+        The text after the first 4,096 characters is stored in the `nr.blob.chunk.1` attribute of the same event. The blob holds only the rest of the message, not a second copy of the beginning. The text is compressed, and the event's `contentEncoding` attribute (for example `gzip`) names the compression. Querying the blob returns it as Base64.
+      </td>
+    </tr>
+
+    <tr>
+      <td>
+        Blob marker
+      </td>
+
+      <td>
+        Events with a blob have `has_blob` set to `true`. They also have a `blob.id` and an `nr.storageIdentifier` that identify the blob. If `has_blob` isn't `true` on a message whose `content` is 4,096 characters long, the text past that point wasn't stored.
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+<Callout variant="important">
+  You can search and alert on the first 4,096 characters of `content`. Text in the blob isn't searchable, so a `WHERE content LIKE ...` condition never matches text past the first 4,096 characters.
+</Callout>
+
+## Find messages that have a blob [#find-blobs]
+
+To see how many messages are long and how many of those have a blob, run:
+
+```sql
+SELECT count(*) FROM LlmChatCompletionMessage
+WHERE length(content) >= 4096
+FACET has_blob
+SINCE 1 day ago
+```
+
+## Read the full message [#read-blob]
+
+1. Find the messages you want, and note the `id` or `nr.storageIdentifier` of each:
+
+   ```sql
+   SELECT id, nr.storageIdentifier, length(content)
+   FROM LlmChatCompletionMessage
+   WHERE has_blob = true AND request_id = '<your request ID>'
+   ```
+
+2. Get the inline text, the encoding, and the blob for a message. Wrap the blob attribute in backticks:
+
+   ```sql
+   SELECT content, contentEncoding, blob(`nr.blob.chunk.1`)
+   FROM LlmChatCompletionMessage
+   WHERE nr.storageIdentifier = '<nr.storageIdentifier from step 1>'
+   LIMIT 1
+   ```
+
+   Fetch the blobs for a few messages at a time rather than a whole time range.
+
+3. Decode the blob. The value in `nr.blob.chunk.1` is Base64. When `contentEncoding` is `gzip`, the decoded bytes are gzip data. For example, with Python:
+
+   ```python
+   import base64, gzip
+
+   blob_text = gzip.decompress(base64.b64decode(chunk)).decode("utf-8")
+   ```
+
+   Or in a shell, with the Base64 value saved to a file:
+
+   ```bash
+   base64 -d chunk.txt | gunzip
+   ```
+
+4. Join the pieces. The full message is the inline `content` followed by the decoded blob text:
+
+   ```python
+   full_message = content + blob_text
+   ```
+
+   The blob continues exactly where `content` stops, so you can join the two with nothing in between.
+
+## Troubleshooting [#troubleshooting]
+
+<table>
+  <thead>
+    <tr>
+      <th style={{ width: "200px" }}>
+        Symptom
+      </th>
+
+      <th>
+        What to check
+      </th>
+    </tr>
+  </thead>
+
+  <tbody>
+    <tr>
+      <td>
+        `content` is exactly 4,096 characters and `has_blob` is empty
+      </td>
+
+      <td>
+        The rest of the message wasn't stored as a blob, so it can't be recovered from New Relic. New Relic kept only the first 4,096 characters.
+      </td>
+    </tr>
+
+    <tr>
+      <td>
+        The blob query returns no value
+      </td>
+
+      <td>
+        Query a time range that includes the message's `timestamp`, and use backticks around `nr.blob.chunk.1`. A blob is kept for as long as its event, so it's gone when the event expires under your data retention.
+      </td>
+    </tr>
+
+    <tr>
+      <td>
+        Decoded text looks like noise
+      </td>
+
+      <td>
+        Check `contentEncoding`. Decompress the Base64 data with the matching method before reading it as text.
+      </td>
+    </tr>
+  </tbody>
+</table>
