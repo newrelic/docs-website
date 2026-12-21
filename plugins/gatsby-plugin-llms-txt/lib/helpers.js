@@ -8,6 +8,13 @@ const remarkParse = require('remark-parse');
 const stringify = require('remark-stringify');
 const yaml = require('js-yaml');
 const { findAttribute } = require('../../../codemods/utils/mdxast');
+// For the MDX next.8 parser's stray code fences; Gatsby 5 deletes this plugin, so it's optional.
+let fixFencedCodeBlocks = () => {};
+try {
+  fixFencedCodeBlocks = require('../../gatsby-remark-mdx-v2-fenced-code-blocks');
+} catch (e) {
+  // not installed: nothing to fix
+}
 // InlinePopover's visible text (`inlineText`) is resolved from this JSON by
 // its `type` prop at React render time - it's never a plain MDX attribute,
 // so it has to be looked up the same way here (English only, matching this
@@ -699,15 +706,17 @@ const transformNode = (node, headingCtx) => {
 const mdxToCleanMarkdown = (mdxAST, minDepth) => {
   // Clone the AST to avoid mutating the original
   const ast = JSON.parse(JSON.stringify(mdxAST));
+  // mdxAST is the raw parse: the page gets this fix as a gatsbyRemarkPlugin.
+  fixFencedCodeBlocks({ markdownAST: ast });
   if (minDepth) {
     const shallowest = shallowestHeadingDepth(ast.children);
     if (shallowest < minDepth) shiftHeadings(ast.children, minDepth - shallowest);
   }
 
-  // Remove import and export statements
-  remove(ast, { type: 'import' });
-  remove(ast, { type: 'export' });
-  remove(ast, { type: 'mdxjsEsm' });
+  // Remove import and export statements. cascade: false, or remove() leaves
+  // an ESM-only root (an empty body + gatsby-plugin-mdx's `_frontmatter`
+  // export) untouched.
+  remove(ast, { cascade: false }, ['import', 'export', 'mdxjsEsm']);
 
   // Page title (frontmatter, not a literal node here) is the implicit H1,
   // so the first real content heading is conventionally H2 - a <Tabs> with
@@ -718,7 +727,13 @@ const mdxToCleanMarkdown = (mdxAST, minDepth) => {
   // place (never array length), so it's safe under plain unist-util-visit,
   // unlike the component-replacement pass above.
   visit(ast, (node) => {
-    if (node.type === 'link' && node.url && node.url.startsWith('/docs/')) {
+    // any root-relative link (/docs, /install, /attribute-dictionary...),
+    // not a protocol-relative //host one
+    if (
+      node.type === 'link' &&
+      node.url?.startsWith('/') &&
+      !node.url.startsWith('//')
+    ) {
       node.url = `https://docs.newrelic.com${node.url}`;
     }
     if (node.type === 'image' && node.url && node.url.startsWith('/')) {
