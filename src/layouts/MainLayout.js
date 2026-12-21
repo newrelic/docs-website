@@ -30,6 +30,7 @@ const MainLayout = ({ children, pageContext }) => {
   const navHeaderHeight = '55px';
   const isStyleGuide =
     slug.match(/\/docs\/style-guide/) || slug.match(/\/docs\/agile-handbook/);
+  const isKb = /\/docs\/kb(\/|$)/.test(slug);
   const addTrailingSlash = (path) => {
     if (path.endsWith('/')) {
       return path;
@@ -121,7 +122,11 @@ const MainLayout = ({ children, pageContext }) => {
         customStyles={{ navLeftMargin: '150px', searchRightMargin: '30px' }}
       />
       <MobileHeader>
-        <RootNavigation locale={locale} isStyleGuide={isStyleGuide} />
+        <RootNavigation
+          locale={locale}
+          isStyleGuide={isStyleGuide}
+          isKb={isKb}
+        />
       </MobileHeader>
       <LoggedInProvider>
         <MainLayoutContext.Provider value={[sidebar]}>
@@ -196,6 +201,7 @@ const MainLayout = ({ children, pageContext }) => {
               <>
                 <RootNavigation
                   isStyleGuide={isStyleGuide}
+                  isKb={isKb}
                   locale={locale}
                   css={css`
                     overflow-x: hidden;
