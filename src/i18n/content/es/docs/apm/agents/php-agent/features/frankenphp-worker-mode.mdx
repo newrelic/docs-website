@@ -1,0 +1,226 @@
+---
+title: Modo worker de FrankenPHP
+tags:
+  - Agents
+  - PHP agent
+  - Features
+metaDescription: 'How the New Relic PHP agent monitors PHP apps in FrankenPHP worker mode: requirements, what it records, how API calls behave across requests, and recommended settings.'
+freshnessValidatedDate: '2026-12-14T00:00:00.000Z'
+translationType: machine
+---
+
+En el [modo worker](https://frankenphp.dev/docs/worker/), FrankenPHP mantiene la aplicación en memoria. Una ejecución del script de worker inicia la aplicación una vez y luego atiende muchos requests. El agente PHP registra el arranque y cada request como transacciones separadas. En el modo clásico de FrankenPHP, el agente registra cada request como lo hace en PHP-FPM, y no necesita nada más allá de los siguientes requisitos.
+
+## Requisitos [#requirements]
+
+FrankenPHP es compatible a partir del agente PHP [12.15.0.45](/docs/release-notes/agent-release-notes/php-release-notes/php-agent-12-15-0-45), tanto en el modo clásico como en el modo worker. Probamos cada versión del agente con la versión más reciente de FrankenPHP y recomendamos ejecutar la más reciente de ambos.
+
+Para monitorear una aplicación en FrankenPHP, necesita:
+
+* Agente PHP 12.15.0.45 o posterior, instalado desde el [archivo tar](/docs/apm/agents/php-agent/installation/php-agent-installation-tar-file). Es el único método de instalación que admite compilaciones ZTS de PHP.
+
+* Una compilación ZTS de PHP 8.3 o posterior. Consulte [Zend Thread Safety](/docs/apm/agents/php-agent/getting-started/php-agent-compatibility-requirements#zts). Ambas instalaciones de FrankenPHP a continuación también ofrecen PHP 8.2, que no es compatible.
+
+* FrankenPHP, instalado de una de estas formas, como se describe en la [documentación de instalación de FrankenPHP](https://frankenphp.dev/docs/#getting-started):
+
+  * Las imágenes oficiales de Docker, `dunglas/frankenphp`.
+  * Los paquetes rpm, deb y apk de los mantenedores de FrankenPHP, en `pkg.henderkes.com`.
+
+  Otras instalaciones, como el binario independiente o Homebrew, no son compatibles.
+
+En una compilación de FrankenPHP que el agente no instrumenta por defecto, el agente registra el arrancar del script del worker pero no sus requests, y registra una advertencia. Dicha compilación proviene de una versión antigua de FrankenPHP o no reporta ninguna versión utilizable. Las compilaciones realizadas con xcaddy o `go build` reportan `dev` y no son compatibles, incluso cuando se compilan a partir de una versión que el agente ha instrumentado. Para conocer las versiones que el agente ha instrumentado y cómo utilizar el instrumento en otras bajo su propio riesgo, consulte [`newrelic.frankenphp.worker_mode`](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-frankenphp-worker_mode).
+
+Los [extension workers](https://frankenphp.dev/docs/extension-workers/) de FrankenPHP no son compatibles.
+
+## Qué registra el agente [#what-recorded]
+
+### El arrancar [#bootstrap]
+
+Cada vez que se inicia un script de trabajo, el agente registra una transacción en segundo plano (transacción no web) llamada `frankenphp/worker/bootstrap`. Muestra cuánto tiempo tardó la aplicación en iniciarse y cualquier error, incluidos los de un inicio que falla antes de su primera llamada a `frankenphp_handle_request()`.
+
+El agente envía la transacción de arranque solo si el daemon ya ha conectado la aplicación cuando se inicia el worker. Para darle tiempo al daemon para conectarlo, consulte [Establecer los tiempos de espera del daemon](#daemon-timeouts).
+
+### requests de trabajador [#worker-requests]
+
+Cada request del worker es una transacción web, registrada como bajo PHP-FPM, con estas diferencias:
+
+* No incluye el tiempo que FrankenPHP pasa configurando el request.
+* El agente omite los encabezados de respuesta que el script establece después de que el controlador de solicitudes regresa, por lo que el tipo de contenido de la transacción puede mostrar el valor que tenía cuando el controlador regresó.
+* Si el controlador de requests es una función interna o un trampolín de `__call` o `__callStatic`, o si el script lo llamó por sí mismo antes de pasarlo por primera vez a `frankenphp_handle_request()`, sus requests no se registran. Los ejecutores del framework en [Notas sobre el framework](#frameworks) pasan un cierre que solo FrankenPHP llama.
+
+### Qué no se registra [#not-recorded]
+
+El código que se ejecuta después de que `frankenphp_handle_request()` retorna, entre requests o después del último, no se registra. Por ejemplo, los oyentes `kernel.terminate` de Symfony no se registran en algunas versiones. Consulte [Notas sobre el framework](#frameworks).
+
+### Transacciones que el script inicia entre requests [#outside-requests]
+
+Si el script de worker inicia una transacción por sí mismo entre requests, con [`newrelic_start_transaction()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_start_transaction) o [`newrelic_set_appname()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_set_appname), el agente la envía como una transacción en segundo plano. Lleva el URI del request anterior y los parámetros de request, y no continúa el rastreo distribuido de ese request. A menos que el script o un framework la nombren, una transacción que sigue abierta cuando el script llama a `frankenphp_handle_request()` la próxima vez, o cuando el script finaliza, se denomina `frankenphp/worker/outside_handle_request`. Una que el script finaliza por sí mismo, con [`newrelic_end_transaction()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_end_transaction), mantiene su nombre predeterminado.
+
+### CPU y memoria [#cpu-memory]
+
+FrankenPHP ejecuta PHP en subprocesos de un proceso, por lo que las cifras de CPU y memoria del agente cubren todo el proceso de FrankenPHP, todos los subprocesos juntos.
+
+### Datos del paquete de Composer [#composer]
+
+Los datos del paquete de Composer, que utiliza [Security RX](/docs/vulnerability-management/getting-started/overview), pueden dejar de reportarse después de que su aplicación se vuelva a conectar a New Relic, como en cualquier proceso de PHP de larga duración. Para conocer la causa y lo que debe hacer, consulte [Los datos del paquete de Composer dejan de reportarse](/docs/apm/agents/php-agent/troubleshooting/composer-package-data-stops-reporting). En FrankenPHP:
+
+* FrankenPHP mantiene sus subprocesos de PHP durante la vida del proceso, tanto en el modo clásico como en el modo worker, a menos que los reinicie. Esto sucede con más frecuencia que bajo PHP-FPM con workers reciclados por `pm.max_requests`.
+* En el modo worker, el límite de requests del script del worker no recupera los datos, porque el hilo sobrevive al reinicio del script. Establecer [`newrelic.vulnerability_management.composer_api.per_process_detection`](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-package-detection-use-composer-api-once-per-process) en `false` lo hace, a costa de un análisis de Composer cada vez que se inicia el script del worker.
+* En el modo worker, el agente recopila los datos solo cuando el arranque carga `vendor/autoload.php`, por lo que una aplicación a la que los requests de worker cambian con `newrelic_set_appname()` no obtiene datos del paquete.
+* Si el arrancar descarta su transacción después de cargar el cargador automático, con `newrelic_ignore_transaction()`, `newrelic_end_transaction(true)` o `newrelic_set_appname()` sin `true` como tercer argumento, los datos se descartan con ella. Debido a que el arrancar hace lo mismo en cada inicio, ese worker no informa datos del paquete.
+
+## Llamada API a través de los requests del worker [#api]
+
+En el modo worker, el tiempo de vida de un worker es una ejecución del script del worker, desde su arrancar hasta que finaliza el script. El script finaliza cuando alcanza su límite de request, después de `exit()` o de un error fatal, o cuando FrankenPHP reinicia sus workers.
+
+El tiempo que tarda en surtir efecto una llamada a la [API del agente](/docs/apm/agents/php-agent/php-agent-api/guide-using-php-agent-api) depende de la llamada:
+
+<table>
+<thead>
+<tr>
+<th width={300}>
+Llamada API
+</th>
+
+<th>
+Cuánto tiempo tardan en surtir efecto
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Llamadas que cambian la transacción actual: nombrarla, agregar parámetros y atributos personalizados, [`newrelic_notice_error()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_notice_error), las llamadas de ignorar, [`newrelic_disable_autorum()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_disable_autorum), etc.
+</td>
+
+<td>
+Solo para la transacción actual. Realizados al arrancar, se aplican a la transacción al arrancar.
+</td>
+</tr>
+
+<tr>
+<td>
+[`newrelic_add_custom_tracer()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_add_custom_tracer), [`newrelic_capture_params()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_capture_params)
+</td>
+
+<td>
+Desde la llamada hasta que finaliza el tiempo de vida del worker, ya sea que se llamen en el arranque o en un request. Si se llaman mientras no se está registrando nada, incluso en un arranque que no se registró, no hacen nada, aunque `newrelic_add_custom_tracer()` sigue devolviendo `true`.
+</td>
+</tr>
+
+<tr>
+<td>
+[`newrelic_set_error_group_callback()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_set_error_group_callback)
+</td>
+
+<td>
+Hasta que otra llamada reemplace la devolución de llamada o finalice el tiempo de vida del worker, independientemente de si se está registrando algo o no.
+</td>
+</tr>
+
+<tr>
+<td>
+[`newrelic_set_appname()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_set_appname)
+</td>
+
+<td>
+Solo para la transacción que inicia. El siguiente request del worker informa a `newrelic.appname` nuevamente, por lo que una llamada en el arranque no cambia a dónde informan los requests del worker. Para reportar requests a otra aplicación, llámela al inicio de cada request, como en PHP-FPM, o establezca `newrelic.appname`.
+</td>
+</tr>
+</tbody>
+</table>
+
+## Configuración recomendada [#config]
+
+### Mantenga activado el límite de request del script del worker [#request-limit]
+
+Cada vez que el script de worker alcanza el límite de requests, se inicia nuevamente y vuelve a ejecutar el arrancar. Todo lo que un arrancar haya omitido porque el daemon aún no había conectado la aplicación se configura nuevamente. Esto cubre la transacción de arrancar, las llamadas API realizadas en el arrancar, la instrumentación del framework configurada en él, y los clientes y conexiones que creó. El límite también restringe cuánto tiempo permanecen vigentes las configuraciones realizadas a través de la API.
+
+No establezca el límite en un valor que nunca reinicie el script. La configuración de cada framework se encuentra en [Notas del framework](#frameworks).
+
+### Configure los tiempos de espera del daemon si el arranque es importante [#daemon-timeouts]
+
+Si al arrancar se crean clientes o conexiones, o si necesita su propia transacción, establezca tanto [`newrelic.daemon.start_timeout`](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-daemon-start_timeout) como [`newrelic.daemon.app_connect_timeout`](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-daemon-app_connect_timeout) en `2s`:
+
+```ini
+newrelic.daemon.start_timeout = 2s
+newrelic.daemon.app_connect_timeout = 2s
+```
+
+Cuando se inicia un worker, es posible que el daemon aún no haya conectado su aplicación. Esto puede suceder después de un inicio en frío, después de que el daemon se reinicia o después de que el daemon descarta una aplicación que no envió datos durante [`newrelic.daemon.app_timeout`](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-daemon-app_timeout) (10 minutos de forma predeterminada). Con el `app_connect_timeout` predeterminado de `0`, no se registra el arrancar de ese worker. Un tiempo de espera de `2s` le da al daemon tiempo para conectar la aplicación.
+
+Un arrancar no registrado pierde más que su propia transacción. Un cliente o conexión creados en él pueden permanecer sin instrumentar durante el resto del tiempo de vida del worker, sin errores.
+
+* Un cliente Predis no informa llamadas a Redis.
+* Un cliente Guzzle no reporta llamadas externas.
+* mysqli, pgsql y la extensión Redis reportan sus llamadas, pero no la instancia (host y puerto).
+* PDO y MongoDB no se ven afectados.
+
+`newrelic.daemon.start_timeout` importa cuando el agente inicia el daemon por sí mismo ([modo agente](/docs/apm/agents/php-agent/advanced-installation/starting-php-daemon-advanced#daemon-autostart)). Hace que el inicio de PHP espere hasta que el daemon esté listo para conectar la aplicación, de modo que se puedan registrar los primeros arrancar. Como alternativa, inicie el daemon antes de FrankenPHP ([modo externo](/docs/apm/agents/php-agent/advanced-installation/starting-php-daemon-advanced#daemon-external)), que no necesita `start_timeout`.
+
+En un host cuya conexión a New Relic es lenta, el daemon puede conectar la aplicación solo después de que finalice la espera, y no se registra el arrancar de ese worker. El arrancar después del siguiente reinicio del script sí se registra.
+
+Ambas configuraciones tienen [alcance](/docs/apm/agents/php-agent/configuration/php-agent-configuration#inivar-scope) SYSTEM, por lo que se aplican a todo el proceso de FrankenPHP, tanto a los hilos clásicos como a los de worker. Cuestan:
+
+* `start_timeout` hace que el agente espere solo cuando inicia el daemon, en el inicio de PHP, hasta 2 segundos.
+* Mientras la aplicación no está conectada, por ejemplo, cuando el daemon no puede comunicarse con New Relic, algunos requests tardan hasta aproximadamente 2 segundos más. La mayoría no espera.
+* FrankenPHP comienza a servir más tarde. El inicio de PHP puede esperar hasta `start_timeout` al daemon, y el arrancar de cada worker puede esperar hasta `app_connect_timeout` a la aplicación. FrankenPHP no atiende requests de PHP hasta que todos los workers estén listos. Retiene las que llegan mientras tanto y responde con un 503 a cualquiera que haya retenido durante 10 segundos.
+
+### Utilice un conjunto de configuraciones de agente para cada proceso de FrankenPHP [#one-config]
+
+FrankenPHP no tiene configuraciones INI por sitio, tanto en el modo clásico como en el worker, por lo que cada sitio que sirve un proceso de FrankenPHP comparte la configuración del agente, lo que incluye `newrelic.enabled`, `newrelic.appname` y `newrelic.license`. Para reportar un sitio a su propia aplicación, llame a [`newrelic_set_appname()`](/docs/apm/agents/php-agent/php-agent-api/newrelic_set_appname) al inicio de cada request y pase la clave de licencia como segundo argumento cuando difiera. Consulte [Llamada API a través de los requests del worker](#api). En el modo worker, una aplicación configurada de esta manera al inicio de cada request no obtiene datos del paquete de Composer. Consulte [Datos del paquete de Composer](#composer).
+
+## Notas framework [#frameworks]
+
+Cada sección indica primero la configuración para el límite de request del script de worker, y luego qué más difiere.
+
+<CollapserGroup>
+<Collapser id="symfony" title="Symfony 7.4 y posterior (symfony/runtime)">
+* Establezca el límite de requests con la variable de entorno `FRANKENPHP_LOOP_MAX` o la opción de tiempo de ejecución `worker_loop_max`. El valor predeterminado es `500`. Con `0` o un valor negativo, el script nunca se reinicia.
+* En `symfony/runtime` 7.4.23 y versiones 7.4 posteriores, 8.1.11 y posteriores, y 8.2, los oyentes `kernel.terminate` se ejecutan dentro del controlador de solicitudes, por lo que se registran. En versiones anteriores, y en todas las versiones 8.0, se ejecutan después de que retorna el controlador de solicitudes, por lo que no se registran. Bajo PHP-FPM, son parte de la transacción.
+
+Para obtener más información, consulte la [documentación de Symfony de FrankenPHP](https://frankenphp.dev/docs/symfony/#symfony-worker-mode-with-frankenphp). Para conocer las versiones de Symfony que el agente admite, consulte [Compatibilidad del agente PHP y requisitos](/docs/apm/agents/php-agent/getting-started/php-agent-compatibility-requirements).
+</Collapser>
+
+<Collapser id="symfony-runtime-frankenphp" title="Symfony anterior a 7.4 (runtime/frankenphp-symfony)">
+* Establezca el límite de requests con la variable de entorno `FRANKENPHP_LOOP_MAX` o la opción de tiempo de ejecución `frankenphp_loop_max`. El valor predeterminado es `500`. Con `-1`, el script nunca se reinicia. `0` y otros valores negativos lo reinician después de cada request.
+* `kernel.terminate` los oyentes se ejecutan después de que el controlador de solicitudes retorna, por lo que no se registran. Bajo PHP-FPM, son parte de la transacción.
+
+Para obtener más información, consulte el [archivo README de `runtime/frankenphp-symfony` ](https://github.com/php-runtime/frankenphp-symfony#options). Para conocer las versiones de Symfony que el agente admite, consulte [Compatibilidad del agente PHP y requisitos](/docs/apm/agents/php-agent/getting-started/php-agent-compatibility-requirements).
+</Collapser>
+
+<Collapser id="laravel-octane" title="Laravel Octane">
+* Establezca el límite de request con la opción `--max-requests` de `php artisan octane:frankenphp`. El valor predeterminado es `500`. Cuando el script de worker de Octane se inicia sin el comando, recurre a `1000`.
+* El middleware terminable, la devolución de llamada `terminating` y los oyentes `RequestTerminated` se ejecutan dentro del controlador de solicitudes, por lo que se registran.
+
+Para obtener más información, consulte la [documentación de Laravel Octane](https://laravel.com/docs/octane#specifying-the-max-request-count), la [documentación de Laravel de FrankenPHP](https://frankenphp.dev/docs/laravel/#laravel-octane) y el [soporte del agente PHP para Laravel](/docs/apm/agents/php-agent/frameworks-libraries/laravel).
+</Collapser>
+
+<Collapser id="yii2" title="Yii2 (yii2-extensions/franken-php)">
+* Establezca el límite de requests con la variable de entorno `MAX_REQUESTS` o el argumento del constructor `maxRequests` del runner. El valor predeterminado es `1000`. El límite no se puede desactivar. Establecerlo en `0` o en un valor negativo reinicia el worker después de cada request.
+* El ejecutor también detiene a un trabajador cuando su uso de memoria alcanza el 90 % de `memory_limit`.
+* Esta sección trata sobre Yii2. La documentación de FrankenPHP cubre Yii3, que el agente no admite.
+
+Para obtener más información, consulte el [paquete `yii2-extensions/franken-php` ](https://github.com/yii2-extensions/franken-php).
+</Collapser>
+
+<Collapser id="custom-worker-script" title="Su propio script de worker">
+* En el script del worker de ejemplo de FrankenPHP, establezca el límite de requests con la variable de entorno `MAX_REQUESTS`. El valor predeterminado es `0`, lo que nunca reinicia el script, así que establézcalo. Por ejemplo, en el Caddyfile:
+
+  ```text
+  {
+      frankenphp {
+          worker {
+              file /path/to/your/worker.php
+              env MAX_REQUESTS 500
+          }
+      }
+  }
+  ```
+
+* Pase a `frankenphp_handle_request()` un cierre que cree una vez y no lo llame directamente.
+
+Para obtener más información, consulte la [documentación del worker de FrankenPHP](https://frankenphp.dev/docs/worker/#restart-the-worker-after-a-certain-number-of-requests).
+</Collapser>
+</CollapserGroup>

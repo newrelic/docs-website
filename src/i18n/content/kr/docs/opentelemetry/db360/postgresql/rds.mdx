@@ -80,8 +80,10 @@ RDS 인스턴스에 연결할 수 있는 시스템에 NRDOT Collector를 설치�
 <Step>
 ## 데이터베이스 사용자 및 권한 설정 [#database-user]
 
-RDS PostgreSQL 인스턴스에 필요한 권한을 가진 모니터링 사용자를 생성하십시오.
+RDS PostgreSQL 인스턴스에 필요한 권한을 가진 모니터링 사용자를 생성하십시오. 환경에 맞는 인증 방법을 선택하십시오:
 
+<CollapserGroup>
+<Collapser title="비밀번호 인증" id="password-auth">
 **모니터링 사용자 및 권한을 생성하려면:**
 
 1. 마스터 사용자로 RDS 인스턴스에 연결하십시오:
@@ -140,6 +142,100 @@ CREATE USER <YOUR_DB_USERNAME> WITH LOGIN PASSWORD '<YOUR_DB_PASSWORD>';
   ```
 
   각 명령이 오류 없이 완료되면 모니터링 사용자, 호스트 및 포트가 모두 올바른 것입니다.
+</Collapser>
+
+<Collapser title="IAM 데이터베이스 인증" id="iam-auth">
+정적 비밀번호의 대안으로, 모니터링 사용자는 수명이 짧은 AWS IAM 데이터베이스 인증 토큰을 사용하여 인증할 수 있습니다.
+
+**모니터링 사용자 및 권한을 생성하려면:**
+
+1. RDS 인스턴스에서 IAM 데이터베이스 인증을 활성화하십시오:
+
+```bash
+aws rds modify-db-instance \
+  --db-instance-identifier <YOUR_DB_INSTANCE_ID> \
+  --enable-iam-database-authentication \
+  --apply-immediately
+```
+
+2. 마스터 사용자로 RDS 인스턴스에 연결하십시오:
+
+```shell
+psql --host=<YOUR_RDS_ENDPOINT> --dbname=postgres --port=5432 --username=<YOUR_MASTER_USERNAME>
+```
+
+3. 모니터링 사용자를 생성하고 `rds_iam` 역할을 부여하십시오:
+
+```sql
+CREATE USER <YOUR_DB_USERNAME> WITH LOGIN;
+GRANT rds_iam TO <YOUR_DB_USERNAME>;
+```
+
+4. 필요에 따라 모니터링 사용자 역할 멤버십을 부여하십시오:
+
+   * PostgreSQL 15 이상을 사용하는 경우, 권한을 상속하도록 역할을 할당하십시오:
+
+     ```sql
+     ALTER ROLE <YOUR_DB_USERNAME> INHERIT;
+     ```
+
+     <Callout variant="tip">
+     PostgreSQL 14를 사용하는 경우 모니터링 사용자가 기본적으로 권한을 상속하므로 이 단계를 건너뛸 수 있습니다.
+     </Callout>
+
+   * 모니터링하려는 모든 데이터베이스에 다음 스키마와 권한을 생성합니다:
+
+     ```sql
+     CREATE SCHEMA IF NOT EXISTS otel;
+     GRANT USAGE ON SCHEMA otel TO <YOUR_DB_USERNAME>;
+     GRANT USAGE ON SCHEMA public TO <YOUR_DB_USERNAME>;
+     GRANT SELECT ON ALL TABLES IN SCHEMA public TO <YOUR_DB_USERNAME>;
+     GRANT pg_monitor TO <YOUR_DB_USERNAME>;
+     CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+     ```
+
+   * (선택 사항) 벡터 메트릭을 수집하려면 각 데이터베이스에 `pgvector` 확장을 생성하십시오:
+
+     ```sql
+     CREATE EXTENSION IF NOT EXISTS vector;
+     ```
+
+     `l1`, `hamming` 및 `jaccard` 거리 함수에는 `pgvector` 버전 `0.7.0` 이상이 필요합니다.
+
+5. 연결할 수 있는 IAM 권한을 부여하십시오:
+
+수집기의 AWS 자격 증명(EC2 인스턴스 프로파일, ECS 작업 역할 또는 IRSA)에 정책을 연결하십시오:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "rds-db:connect",
+      "Resource": "arn:aws:rds-db:<YOUR_AWS_REGION>:<YOUR_ACCOUNT_ID>:dbuser:<DB_RESOURCE_ID>/<YOUR_DB_USERNAME>"
+    }
+  ]
+}
+```
+
+| 플레이스홀더             | 설명                                                                                                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<DB_RESOURCE_ID>` | RDS 인스턴스의 `DbiResourceId` (인스턴스 식별자가 아님). 다음을 실행하여 가져오십시오: `aws rds describe-db-instances --db-instance-identifier <YOUR_DB_INSTANCE_ID> --query 'DBInstances[0].DbiResourceId'` |
+
+<Callout variant="tip">
+IAM 정책 변경 사항이 전파되는 데 몇 분 정도 걸릴 수 있습니다. 정책을 연결한 직후에 연결을 시도하면, 정책이 이미 올바르게 연결되어 있더라도 액세스 거부 오류가 발생하여 실패할 수 있습니다.
+</Callout>
+
+6. TLS를 활성화하십시오:
+
+AWS RDS/Aurora는 IAM 인증 연결에 SSL이 필요합니다. `tls.insecure: false` 및 `tls.ca_file`을(를) [Amazon RDS 인증서 번들](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem)로 설정하십시오.
+
+7. 연결 로깅을 활성화하십시오:
+
+PostgreSQL은 기본적으로 성공한 로그인을 로그에 기록하지 않습니다. 각 수집기 로그인이 기록되도록 인스턴스에 연결된 RDS 파라미터 그룹에서 `log_connections`을(를) `1` (으)로 설정하십시오. 로그 항목에는 로그인 시 IAM 인증을 사용했는지 또는 비밀번호를 사용했는지 표시되지 않습니다.
+</Collapser>
+</CollapserGroup>
 </Step>
 
 <Step>
@@ -159,10 +255,12 @@ RDS PostgreSQL 특정 설정으로 NRDOT Collector를 구성하십시오.
   sudo nano /etc/nrdot-collector/postgresql-config.yaml
 ```
 
-2. 이전 단계에서 생성한 `postgresql-config.yaml` 파일에 다음 설정을 추가하십시오:
+2. 이전 단계에서 생성한 `postgresql-config.yaml` 파일에 다음 설정을 추가하십시오. 이전 단계에서 설정한 인증 방법을 선택하십시오:
 
+<CollapserGroup>
+<Collapser title="비밀번호 인증" id="password-config">
 <OtelConfig
-  inputOptions={[{"name":"host","label":"PostgreSQL RDS 엔드포인트","codeLine":3,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"PostgreSQL RDS 엔드포인트를 입력하십시오."},{"name":"port","label":"PostgreSQL 포트","codeLine":3,"defaultValue":"5432","toolTip":"PostgreSQL 포트 번호를 입력하십시오. 기본값은 5432입니다."},{"name":"username","label":"데이터베이스 사용자 이름","codeLine":4,"defaultValue":"newrelic","toolTip":"인증을 위해 데이터베이스 사용자 이름을 입력하세요."},{"name":"database","label":"데이터베이스 이름","codeLine":7,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"모니터할 데이터베이스의 이름을 입력하십시오."},{"name":"endpoint","label":"뉴렐릭 OTLP 엔드포인트","codeLine":59,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"뉴렐릭 OTLP 엔드포인트를 입력하십시오. 자세한 내용은 https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/를 참조하십시오."},{"name":"licenseKey","label":"뉴렐릭 라이선스 키","codeLine":61,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"뉴렐릭 라이선스 키를 입력하십시오."}]}
+  inputOptions={[{"name":"host","label":"PostgreSQL RDS 엔드포인트","codeLine":3,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"PostgreSQL RDS 엔드포인트를 입력하십시오."},{"name":"port","label":"PostgreSQL 포트","codeLine":3,"defaultValue":"5432","toolTip":"PostgreSQL 포트 번호를 입력하십시오. 기본값은 5432입니다."},{"name":"username","label":"데이터베이스 사용자 이름","codeLine":4,"defaultValue":"newrelic","toolTip":"인증을 위해 데이터베이스 사용자 이름을 입력하세요."},{"name":"database","label":"데이터베이스 이름","codeLine":7,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"모니터할 데이터베이스의 이름을 입력하십시오."},{"name":"endpoint","label":"뉴렐릭 OTLP 엔드포인트","codeLine":57,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"뉴렐릭 OTLP 엔드포인트를 입력하십시오. 자세한 내용은 https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/를 참조하십시오."},{"name":"licenseKey","label":"뉴렐릭 라이선스 키","codeLine":59,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"뉴렐릭 라이선스 키를 입력하십시오."}]}
   config={`receivers:
   nrpostgresql:
    endpoint: "<input1>:<input2>"
@@ -255,6 +353,134 @@ RDS PostgreSQL 특정 설정으로 NRDOT Collector를 구성하십시오.
   tipMdx={{ body: null }}
   onChange={() => {}}
 />
+</Collapser>
+
+<Collapser title="IAM 데이터베이스 인증" id="iam-config">
+<OtelConfig
+  inputOptions={[{"name":"region","label":"AWS 지역","codeLine":3,"defaultValue":"us-east-1","toolTip":"RDS 인스턴스의 AWS 리전을 입력하십시오"},{"name":"host","label":"PostgreSQL RDS 엔드포인트","codeLine":6,"defaultValue":"mydb-instance.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com","toolTip":"PostgreSQL RDS 엔드포인트를 입력하십시오."},{"name":"port","label":"PostgreSQL 포트","codeLine":6,"defaultValue":"5432","toolTip":"PostgreSQL 포트 번호를 입력하십시오. 기본값은 5432입니다."},{"name":"username","label":"데이터베이스 사용자 이름","codeLine":7,"defaultValue":"newrelic","toolTip":"인증을 위해 데이터베이스 사용자 이름을 입력하세요."},{"name":"database","label":"데이터베이스 이름","codeLine":10,"defaultValue":"YOUR_DATABASE_NAME","toolTip":"모니터할 데이터베이스의 이름을 입력하십시오."},{"name":"endpoint","label":"뉴렐릭 OTLP 엔드포인트","codeLine":64,"defaultValue":"https://otlp.nr-data.net:4318","toolTip":"뉴렐릭 OTLP 엔드포인트를 입력하십시오. 자세한 내용은 https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/를 참조하십시오."},{"name":"licenseKey","label":"뉴렐릭 라이선스 키","codeLine":66,"defaultValue":"YOUR_LICENSE_KEY","toolTip":"뉴렐릭 라이선스 키를 입력하십시오."}]}
+  config={`extensions:
+  aws_iam_db_auth:
+   region: "<input1>"
+  receivers:
+  nrpostgresql:
+   endpoint: "<input2>:<input3>"
+   username: "<input4>"
+   db_auth: aws_iam_db_auth
+   databases:
+     - <input5>
+   # top_query/query_sample scan pg_stat_statements/pg_stat_activity cluster-wide
+   # regardless of the databases list above; on RDS/Aurora, exclude reserved
+   # databases the monitoring user can never reach.
+   exclude_databases:
+     - rdsadmin
+   collection_interval: 15s
+   events:
+     db.server.top_query:
+       enabled: true
+     db.server.query_sample:
+       enabled: true
+     db.server.query_plan:
+       enabled: true
+   top_query_collection:
+     max_rows_per_query: 1000
+     top_n_query: 200
+     collection_interval: 60s
+     allowed_comment_keys: [nr_service_guid]
+   query_sample_collection:
+     max_rows_per_query: 1000
+     allowed_comment_keys: [nr_service_guid]
+   resource_attributes:
+     db.system.version:
+       enabled: true
+   # Metrics needed for the out-of-the-box dashboard but disabled by default:
+   # see "Available metrics" below for the full default-on/default-off breakdown.
+   metrics:
+     postgresql.database.locks:
+       enabled: true
+     postgresql.deadlocks:
+       enabled: true
+     postgresql.function.calls:
+       enabled: true
+     postgresql.query.conflicts:
+       enabled: true
+     postgresql.sequential_scans:
+       enabled: true
+     postgresql.temp.io:
+       enabled: true
+     postgresql.temp_files:
+       enabled: true
+   # AWS RDS/Aurora requires SSL for IAM-authenticated connections.
+   tls:
+     insecure: false
+     ca_file: <PATH_TO_RDS_CA_BUNDLE>
+  processors:
+  batch:
+  batch/metrics:
+   send_batch_size: 8192
+   send_batch_max_size: 8192
+   timeout: 10s
+  exporters:
+  otlp/newrelic:
+   endpoint: "<input6>"
+   headers:
+     api-key: "<input7>"
+   compression: gzip
+   sending_queue:
+     enabled: true
+     sizer: bytes
+     queue_size: 100_000_000
+     num_consumers: 10
+     batch:
+       sizer: bytes
+       max_size: 1_000_000
+       min_size: 0
+       flush_timeout: 5s
+   retry_on_failure:
+     enabled: true
+     initial_interval: 5s
+     max_interval: 30s
+     max_elapsed_time: 300s
+  service:
+  extensions: [aws_iam_db_auth]
+  telemetry:
+   metrics:
+     level: none
+  pipelines:
+   metrics:
+     receivers: [nrpostgresql]
+     processors: [batch/metrics]
+     exporters: [otlp/newrelic]
+   logs:
+     receivers: [nrpostgresql]
+     processors: [batch]
+     exporters: [otlp/newrelic]`}
+  fileName="postgresql-config.yaml"
+  tipMdx={{ body: null }}
+  onChange={() => {}}
+/>
+
+<Callout variant="tip">
+[Amazon RDS 인증서 번들](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem)을 다운로드하고 `ca_file`에서 해당 경로를 참조하십시오.
+</Callout>
+</Collapser>
+</CollapserGroup>
+
+### 구성 매개변수
+
+다음 표에서는 `nrpostgresql` 수신자에 대한 주요 설정 초기화에 대해 설명합니다.
+
+| 매개변수                            | 설명                                                                                                                            |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `<YOUR_RDS_ENDPOINT>`           | RDS 인스턴스 엔드포인트 호스트명을 입력하십시오.                                                                                                  |
+| `<YOUR_DB_PORT>`                | PostgreSQL 데이터베이스 포트를 입력하십시오.                                                                                                 |
+| `<YOUR_DB_USERNAME>`            | 데이터베이스 사용자 이름을 입력하세요.                                                                                                         |
+| `<YOUR_DB_PASSWORD>`            | 데이터베이스 비밀번호를 입력하세요.                                                                                                           |
+| `<YOUR_DATABASE_NAME>`          | 모니터링할 데이터베이스의 이름을 입력합니다.                                                                                                      |
+| `databases`                     | 통계를 수집할 데이터베이스 목록입니다. 기본값: `[]` (모든 비템플릿 데이터베이스). 메트릭에만 적용됩니다. 쿼리 샘플 및 상위 쿼리는 이 목록을 무시하며 오직 `exclude_databases`에 의해서만 필터링됩니다. |
+| `exclude_databases`             | 통계, 쿼리 샘플 및 상위 쿼리에서 제외된 데이터베이스입니다. 기본값: `[]`. 모니터링 사용자가 접근할 수 없는 관리형 서비스 내부 데이터베이스(`rdsadmin` 등)에 이를 사용하십시오.                  |
+| `<YOUR_NEWRELIC_OTLP_ENDPOINT>` | 뉴렐릭 OTLP 엔드포인트를 입력하십시오. 자세한 내용은 [뉴렐릭 OTLP 엔드포인트](/docs/opentelemetry/best-practices/opentelemetry-otlp/)를 참조하십시오.             |
+| `<YOUR_NEWRELIC_LICENSE_KEY>`   | 뉴렐릭 [라이선스 키](/docs/apis/intro-apis/new-relic-api-keys/#ingest-license-key)를 입력하십시오.                                           |
+| `collection_interval`           | 메트릭 스크랩 간격을 입력하십시오. 기본값: `15s`.                                                                                               |
 
 <Callout variant="tip">
 당신은 또한 수:
