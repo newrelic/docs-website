@@ -1,0 +1,493 @@
+---
+title: Federatedログのセットアップと設定
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'Set up Federated Logs: deploy a Pipeline Control gateway, provision AWS resources with Terraform, and verify your log data is queryable from New Relic.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+このガイドに従って<DNT>Federated Logs</DNT>をセットアップし、ログデータを保存するAWSリソースをプロビジョニングして、データがNew Relicに送信されていることを確認してください。
+
+## 互換性と要件 [#requirements]
+
+### サポート対象 [#supported]
+
+* AWSリージョン：`us-west-2`および `ap-south-1`
+* ログソース：New Relic APMエージェント、infrastructureエージェント、Kubernetesエージェント、<DNT>Fluent Bit</DNT>、<DNT>Fluentd</DNT>、および<DNT>OpenTelemetry Collector</DNT>。サポートされているバージョンについては、[「エージェント設定の変更」の互換性マトリックス](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/#compatibility-matrix-supported-agents-and-versions)を参照してください。
+
+<Callout variant="tip">
+まだサポートされていないリージョンが必要な場合は、[サポートされているリージョン](/docs/logs/federated-logs/introduction-federated-logs#regions)を参照して新しいリージョンをリクエストしてください。
+</Callout>
+
+### 前提条件 [#prerequisites]
+
+* New Relic <InlinePopover type="licenseKey" />および<InlinePopover type="userKey" />。これらをまだお持ちでない場合は、セットアップ中に作成できます。
+* <DNT>Pipeline Control gateway</DNT> デプロイされたバージョン3.2.0以降。[Pipeline Controlゲートウェイのセットアップとデプロイ](/docs/new-relic-control/pipeline-control/gateway/set-up-and-deploy-pipeline-control/)を参照してください。
+* <DNT>Pipeline Control gateway</DNT>にデータを送信するように設定されたログソース。[「エージェント設定を変更する」](/docs/new-relic-control/pipeline-control/gateway/modify-agent-configuration/)を参照してください。
+* 選択したリージョンでIAMロール、S3バケット、SQSキュー、Glueカタログ、およびFlinkアプリケーションを作成する権限を持つAWSアカウント。
+* <DNT>AWS CLI</DNT>、Python 3、およびバージョン1.6以上の<DNT>Terraform</DNT>がインストールされていること。
+
+<Callout variant="important">
+Fluxなしでゲートウェイをデプロイした場合でも、<DNT>Federated Logs</DNT>をセットアップしてパーティションを作成できます。このモードではこれらの操作は機能しないため、Fleet Control UIを使用してエージェントをインストールまたはアップグレードしないでください。詳細については、[Fluxを使用しないPipeline Controlゲートウェイのインストール](/docs/new-relic-control/pipeline-control/gateway/install-gateway-without-flux/)を参照してください。
+</Callout>
+
+### 権限 [#permissions]
+
+デフォルトでは、<DNT>**All product admin**</DNT>、<DNT>**Standard user**</DNT>、および<DNT>**Read only**</DNT>のロールは、<DNT>Federated Logs</DNT>のセットアップとパーティションを表示できます。<DNT>**All product admin**</DNT>のみが、それらを作成、編集、および削除することもできます。
+
+[カスタムロールを作成](/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#roles)し、それに特定の<DNT>Federated Logs</DNT>機能を割り当てる場合は、次のいずれかの方法を使用します：
+
+* **NerdGraph**：[NerdGraph経由でアカウントスコープのカスタムロールを作成し](/docs/apis/nerdgraph/examples/nerdgraph-manage-groups/#account-scoped-role)、以下の表の権限IDを`permissionIds`配列に追加します。
+* **UI**：[新しいカスタムロールを作成する](/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#roles)か、既存のロールを編集して、<DNT>**Logs**</DNT>セクションから<DNT>Federated Logs</DNT>機能を追加します。
+
+<Callout variant="important">
+機能によっては、他の機能よりも広範なアクセス権を付与するものがあります。たとえば、**Delete** \[削除]は読み取りおよび変更のアクセス権も付与します。より限定的な権限のみを付与したい場合は、**Delete** \[削除]ではなく、その特定の権限を選択してください。
+</Callout>
+
+次の表に、各権限IDとそれが付与する内容を示します：
+
+<table>
+<thead>
+<tr>
+<th>
+機能
+</th>
+
+<th>
+権限ID
+</th>
+
+<th>
+説明
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Read**</DNT>
+</td>
+
+<td>
+`federated_log.read.setup`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>のセットアップの表示
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Modify**</DNT>
+</td>
+
+<td>
+* `federated_log.create.setup`
+* `federated_log.update.setup`
+* `federated_log.read.setup`
+* `federated_log.create.partition`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>のセットアップの表示、作成、および編集
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Setup**</DNT> &gt; <DNT>**Delete**</DNT>
+</td>
+
+<td>
+* `federated_log.delete.setup`
+* `federated_log.read.setup`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>のセットアップの表示および削除
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Read**</DNT>
+</td>
+
+<td>
+`federated_log.read.partition`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>パーティションを表示
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Modify**</DNT>
+</td>
+
+<td>
+* `federated_log.create.partition`
+* `federated_log.update.partition`
+* `federated_log.read.partition`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>パーティションの表示、作成、および編集
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>**Federated Logs Partition**</DNT> &gt; <DNT>**Delete**</DNT>
+</td>
+
+<td>
+* `federated_log.delete.partition`
+* `federated_log.read.partition`
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>パーティションの表示および削除
+</td>
+</tr>
+</tbody>
+</table>
+
+## 設定 [#setup]
+
+<Steps>
+<Step>
+### ガイド付きフローの開始 [#start-guided-flow]
+
+New Relicプラットフォームから、<DNT>**Logs &gt; Federated Logs**</DNT>に移動し、新しいセットアップを開始してください。
+</Step>
+
+<Step>
+### Enter details\[詳細を入力] [#enter-details]
+
+ログデータをクエリするアカウントを選択し、セットアップに名前を付け、使用するPipeline Controlゲートウェイフリートを選択して、保持期間を設定します。既存のセットアップのアカウントは変更できません。
+
+保持期間とは、ログデータがS3バケットから削除されるまでに保持される期間のことです。デフォルトは30日です。代わりにデータを無期限に保持するには、[リソースをプロビジョニング](#provision-resources)する際にデータ保持期間をオフにしてください。
+
+セットアップ名を入力すると、進行状況は下書きとして自動的に保存されます。
+</Step>
+
+<Step>
+### Provision resources\[リソースのプロビジョニング] [#provision-resources]
+
+これにより、S3バケット、SQSキュー、Glueカタログ、Flinkジョブ、IAMロールなど、フェデレーテッドログデータを保存および処理するAWSリソースが作成されます。次の点を考慮して、画面の指示に従ってそれらをプロビジョニングしてください：
+
+1. エクスポートされたライセンスとAPIキーの値をコピーして、Terraformがインストールされている任意のマシンまたはCI/CDパイプラインで実行してください。Terraformファイルを実行するための環境変数として、それらが必要になります。
+
+2. `data-processing.tf`と`federated-logs.tf`をダウンロードします。フリートにすでに<DNT>Federated Logs</DNT>がセットアップされている場合、以前にそのフリートに`data-processing.tf`を適用したため、`federated-logs.tf`のみが利用可能です。
+
+3. ファイルを更新します。どのファイルを更新するかは、フリートとストレージアカウントにより異なります：
+
+   * **セットアップで新しいフリートを使用する場合は、**両方のファイルを更新してください。
+   * **セットアップで既存のフリートと、すでに<DNT>Federated Logs</DNT>がセットアップされているストレージアカウントを使用している場合は、**`federated-logs.tf`のみを更新してください。
+   * **セットアップで既存のフリートと新しいストレージアカウントを使用する場合は、**ダウンロードした`federated-logs.tf`と、そのフリートにすでに適用されている`data-processing.tf`を更新してください。
+
+   `data-processing.tf`で、次のフィールドを更新します：
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   フィールド
+   </th>
+
+   <th>
+   説明
+   </th>
+
+   <th>
+   例
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `auth_mode`
+   </td>
+
+   <td>
+   ゲートウェイがIRSA（サービスアカウントのIAMロール）またはEKSポッドアイデンティティを使用してAWSで認証するかどうか
+   </td>
+
+   <td>
+   `"irsa"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `k8s_namespace`
+   </td>
+
+   <td>
+   <DNT>Pipeline Control gateway</DNT>が実行されるKubernetesネームスペース
+   </td>
+
+   <td>
+   `"newrelic"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `k8s_service_account_name`
+   </td>
+
+   <td>
+   ゲートウェイポッドが使用するKubernetesサービスアカウント
+   </td>
+
+   <td>
+   `"pipeline-control-gateway"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `oidc_provider_arn`
+   </td>
+
+   <td>
+   クラスタのIAM OIDCプロバイダーARN。次の場合に必須 `auth_mode = "irsa"`
+   </td>
+
+   <td>
+   `"arn:aws:iam::123456789012:oidc-provider/..."`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `cluster_name`
+   </td>
+
+   <td>
+   クラスタ名。次の場合に必須 `auth_mode = "pod_identity"`
+   </td>
+
+   <td>
+   `"my-cluster"`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `allowed_source_account_ids`
+   </td>
+
+   <td>
+   ゲートウェイとストレージが異なるAWSアカウントにある場合にのみ必要です。ストレージの宛先を作成するすべてのAWSアカウントのIDをリストアップしてください。
+   </td>
+
+   <td>
+   `["111111111111"]`
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+   デフォルトを変更する場合は、`federated-logs.tf`で次のフィールドを更新します：
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   フィールド
+   </th>
+
+   <th>
+   説明
+   </th>
+
+   <th>
+   例
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `data_retention_enabled`
+   </td>
+
+   <td>
+   保持期間より古いデータをS3バケットから完全に削除するかどうかを制御します。デフォルトは`true`です。データを無期限に保持するには、これを`false`に設定します。その場合、保持期間は無効になります。
+   </td>
+
+   <td>
+   `false`
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `enable_dashboard`
+   </td>
+
+   <td>
+   Terraformが、S3、SQS、およびFlinkからのメトリクスを通じてパイプラインの健全性のエンドツーエンドビューを提供するダッシュボードをプロビジョニングするかどうかを制御します。デフォルトは`true`です。ダッシュボードをスキップするには、このフィールドを`false`に設定します。
+   </td>
+
+   <td>
+   `false`
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+4. TerraformがインストールされているマシンまたはCI/CDパイプラインで、`data-processing.tf`を適用してから`federated-logs.tf`を適用します：
+
+   * **ゲートウェイとストレージが同じAWSアカウントにある場合は、**両方のファイルに同じ認証情報を使用してください。
+
+   * **ゲートウェイとストレージが異なるAWSアカウントにある場合は、**ゲートウェイが実行されているアカウントの認証情報を使用して`data-processing.tf`を適用してください。次に、ストレージの保存先を作成するアカウントの認証情報を使用して`federated-logs.tf`を適用してください。
+
+   * **`data-processing.tf`がすでに適用されている既存のフリートにセットアップを追加する場合は、**そのストレージアカウントのIDが`data-processing.tf`の`allowed_source_account_ids`フィールドにあるかどうかを確認してください：
+
+     * そうでない場合は、それを追加し、ゲートウェイアカウントの認証情報を使用して`data-processing.tf`を再適用してください。次に、`federated-logs.tf`を適用します。
+     * そうである場合は、`federated-logs.tf`のみを適用します。
+
+   ```bash
+   cd <PATH_TO_TERRAFORM_DIRECTORY>
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+
+   `federated-logs.tf`を実行すると、ターミナルにセットアップIDが出力されます。後でセットアップをテストするために、これを保存してください。
+
+5. `data-processing.tf`で`auth_mode`を`irsa`に設定し、Fluxなしでゲートウェイをデプロイした場合は、サービスアカウントにアノテーションを追加してからポッドを再起動し、ゲートウェイポッドにAWSへのアクセス権を付与してください。
+
+   a. `data-processing.tf`用の`terraform apply`が出力する`base_role_arn`の出力を使用してください：
+
+   ```bash
+   kubectl annotate serviceaccount <SERVICE_ACCOUNT_NAME> -n <NAMESPACE> \
+     eks.amazonaws.com/role-arn=<base_role_arn output> --overwrite
+   ```
+
+   b.アノテーションを適用するには、ポッドを再起動してください：
+
+   ```bash
+   kubectl rollout restart deployment/<GATEWAY_DEPLOYMENT_NAME> -n <NAMESPACE>
+   ```
+
+これらの手順を完了したら、New Relicのガイド付きフローに戻り、[Set routing condition\[ルーティング条件の設定\]](#routing-condition)に進んでください。
+</Step>
+
+<Step>
+### Set routing condition\[ルーティング条件の設定] [#routing-condition]
+
+ルーティング条件は、ゲートウェイがフェデレーテッドストレージにルーティングするログを定義します。すべてのセットアップにはデフォルトパーティションがあり、このステップではそのルーティング条件を設定します。
+
+<Callout variant="tip">
+ルーティング条件がない場合、ゲートウェイはフェデレーテッドストレージにログをルーティングしません。他のログと同様に、New Relicに送信します。
+</Callout>
+
+各条件は、`severity_number`や`attributes["environment"]`などの属性を、`=`、`!=`、`>`、`<`、`>=`、または`<=`を使用して値と比較します。複数の条件を`AND`または`OR`で組み合わせます。
+
+考慮すべき条件の例をいくつか示します：
+
+* すべてのログをフェデレーテッドストレージにルーティングするには、`true == true`を使用してください。
+* エラーログとフェイタルログのみをルーティングするには、`severity_number >= 17`を使用してください。
+* 特定のサービスからログをルーティングするには、`resource.attributes["service.name"] == "payment-service"`を使用します。
+
+これらのルーティングされたログの一部を個別に管理するために、後で同じセットアップ内にさらにカスタムパーティションを作成できます。[<DNT>Federated Logs</DNT>パーティションの作成と管理](/docs/logs/federated-logs/manage-partitions)を参照してください。
+</Step>
+
+<Step>
+### 設定のデプロイ [#deploy-configuration]
+
+このステップでは、新しいルーティング条件を含む更新された<DNT>Pipeline Control gateway</DNT>設定をゲートウェイフリートにデプロイします。画面の指示に従って<DNT>Fleet Control</DNT>経由でデプロイメントを完了し、ガイド付きフローに戻って続行してください。
+</Step>
+
+<Step>
+### セットアップのテスト [#test-setup]
+
+エンドツーエンドチェックを実行して、ログがS3バケットからNew Relicに流れていることを確認してください。ゲートウェイとS3バケットが同じAWSアカウントにある場合は、画面の指示に従ってください。
+
+別のアカウントにある場合：
+
+1. `data-processing.tf`の`module "data_processing" { ... }`ブロック内に、次の引数を追加します。
+
+   ```hcl
+   e2e_validation_config = {
+     enabled      = true
+     pcg_endpoint = "https://pcg.example.com"
+     test_payload = jsonencode({ message = "federated-logs e2e test", level = "info" })
+
+     vpc_config = {
+       subnet_ids         = ["subnet-xxxx", "subnet-yyyy"]
+       security_group_ids = ["sg-xxxx"]
+     }
+
+     setup_id      = "<newrelic_federated_logs_setup_id>"
+     nr_account_id = <YOUR_NR_ACCOUNT_ID>
+   }
+   ```
+
+2. 次の詳細を更新します：
+
+   * `vpc_config`：ゲートウェイに到達できるサブネット用の`subnet_ids`および`security_group_ids`。
+   * `pcg_endpoint`：ゲートウェイのエンドポイント。
+   * `setup_id`：[<DNT>**Provision resources**</DNT>](#provision-resources)ステップで`federated-logs.tf`を実行した際にターミナルから保存したID。
+   * `nr_account_id`: New RelicアカウントID。
+
+3. [<DNT>**Provision resources**</DNT>](#provision-resources)ステップで`data-processing.tf`を実行したのと同じディレクトリで、`terraform apply`を実行してください。
+
+4. ガイド付きフローに戻り、テストを開始してください。
+
+<Callout variant="tip">
+テストが失敗した場合は、Terraformの設定が正常に適用されたこと、ゲートウェイのデプロイメントがエラーなしで完了したこと、およびAWS IAMロールに正しい権限があることを確認してください。ヘルプについては、[<DNT>Federated Logs</DNT>のトラブルシューティング](/docs/logs/federated-logs/troubleshooting)を参照してください。
+</Callout>
+</Step>
+</Steps>
+
+## データが送信されていることを確認する [#confirm-data]
+
+テストが成功してから数分以内に、<DNT>**Logs &gt; Federated Logs**</DNT>でセットアップに**Active**\[アクティブ]ステータスが表示されます。ログがNew Relicに到達していることを確認してください：
+
+* <DNT>**Logs**</DNT>のUIで、`FROM Log_federated SELECT count(*) SINCE 30 minutes ago`を実行し、カウントが0より大きいことを確認してください。
+* セットアップのデフォルトパーティションは<DNT>**Logs &gt; Data Partitions &gt; Federated Logs**</DNT>の下に表示されます。そこで実行できる内容については、[<DNT>Federated Logs</DNT>パーティションの作成と管理](/docs/logs/federated-logs/manage-partitions)を参照してください。
+* [<DNT>**Provision resources**</DNT>](#provision-resources)中に`enable_dashboard`を`false`に設定しなかった場合は、[one.newrelic.com/dashboards](https://one.newrelic.com/dashboards)にアクセスして`Federated Logs - <YOUR_SETUP_NAME>`という名前のセットアップのダッシュボードを見つけてください。
+
+これらのチェックが失敗した場合は、[<DNT>Federated Logs</DNT>のトラブルシューティング](/docs/logs/federated-logs/troubleshooting)を参照してください。
+
+<Callout variant="important">
+<DNT>Pipeline Control</DNT> UIから直接<DNT>Federated Logs</DNT>の設定を編集しないでください。設定を変更するには、<DNT>Federated Logs</DNT>セットアップのガイド付きフローを使用してください。
+</Callout>
+
+## 関連記事 [#related-articles]
+
+<DocTiles>
+<DocTile title="フェデレーテッドログをクエリする" path="/docs/logs/federated-logs/query-federated-logs">
+Logs UI\[ログUI]から、またはNew RelicプラットフォームのどこからでもNRQLを使用して、フェデレーテッドログをクエリできます。
+</DocTile>
+
+<DocTile title="Federatedログパーティションの作成と管理" path="/docs/logs/federated-logs/manage-partitions">
+パーティションを作成、表示、編集、一時停止し、ルーティング順序によってログの保存先がどのように決定されるかを理解します。
+</DocTile>
+
+<DocTile title="Federatedログセットアップの管理" path="/docs/logs/federated-logs/manage-setups">
+セットアップのステータスとヘルスを表示し、ルーティングの一時停止または再開、および不要になったセットアップの廃止を行います。
+</DocTile>
+
+<DocTile title="Federatedログのトラブルシューティング" path="/docs/logs/federated-logs/troubleshooting">
+セットアップ、運用、Flinkジョブ、および先行書き込みログの問題を診断し、解決します。
+</DocTile>
+</DocTiles>

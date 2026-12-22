@@ -1,0 +1,179 @@
+---
+title: Ajustar o desempenho do Federated Logs
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: Control how quickly new Federated Logs become queryable and how much S3 write cost you incur by tuning three gateway batching settings.
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+O <DNT>Pipeline Control gateway</DNT> não grava cada linha de log no armazenamento no momento em que chega. Gravar cada registro individualmente criaria um número enorme de arquivos minúsculos e aumentaria os custos de gravação S3. Em vez disso, ele coleta os registros de log em um grupo e os grava como um único arquivo quando o grupo é grande o suficiente.
+
+Você controla com que frequência os grupos são gravados com três configurações. Gravar com mais frequência → menor tempo até ser consultável, maior custo de gravação no S3. Gravar com menos frequência → menor custo, maior tempo até ser consultável. Nenhuma configuração melhora ambos.
+
+## Configurações de lote [#settings]
+
+Um grupo de registros de log é gravado no S3 como um único arquivo assim que **qualquer um** desses três limites é atingido (o que ocorrer primeiro):
+
+### `max_batch_size` — um limite de contagem de registros [#max-batch-size]
+
+Quantos registros de log o <DNT>gateway</DNT> coleta antes de gravar no S3. Reduza esse valor para gravar com mais frequência (menor tempo até ser consultável, maior custo). Aumente-o para gravar com menos frequência (menor custo, maior tempo até ser consultável). O padrão é 25.000.
+
+### `max_batch_bytes` — um limite de tamanho de dados [#max-batch-bytes]
+
+Isso limita o tamanho de cada lote gravado no S3. Isso não limita a memória do pod. Aumentar `max_batch_size` ou `max_batch_bytes` aumenta o pico de uso de memória, portanto, monitore a memória do pod e aumente o limite de memória, se necessário. O padrão é 50 MB/52.428.800 bytes.
+
+### `flush_interval` — um limite de tempo [#flush-interval]
+
+O tempo máximo que o <DNT>gateway</DNT> aguarda antes de gravar quaisquer registros que tenham se acumulado, mesmo se o grupo não estiver cheio. Sem esse limite, os registros poderiam aguardar muito tempo durante períodos de baixo volume de logs, quando o grupo enche lentamente. O temporizador apenas aciona uma gravação se houver registros aguardando. Não produz gravações vazias. Em alto volume, o grupo geralmente enche antes de o temporizador disparar, portanto, o temporizador raramente aciona uma gravação. O padrão é 5 segundos.
+
+## Qual configuração aciona uma gravação [#write-trigger]
+
+Uma gravação é acionada pelo limite que for atingido primeiro. O tempo efetivo entre as gravações é:
+
+```
+time between writes = the smallest of:
+  - flush_interval                              (the time limit)
+  - time to reach max_batch_size records        (the record count limit)
+  - time to reach max_batch_bytes of data       (the size limit)
+```
+
+Qual limite aciona gravações na prática depende do seu volume de logs:
+
+| Seu volume de logs                       | O que geralmente aciona uma gravação                                                          | Configuração para ajustar |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------- |
+| **Baixo**                                | O limite de tempo (`flush_interval`) — os registros se acumulam lentamente                    | `flush_interval`          |
+| **Médio/Alto**                           | A contagem de registros (`max_batch_size`) — os registros se acumulam rapidamente             | `max_batch_size`          |
+| **Contagem de registros alta + elevada** | O limite de tamanho (`max_batch_bytes`) — o tamanho é atingido antes da contagem de registros | `max_batch_bytes`         |
+
+<Callout variant="important">
+Ajustar um limite que não está acionando gravações no momento não tem efeito. Por exemplo, aumentar `max_batch_size` não faz nada em baixo volume se o limite de tempo já estiver acionando as gravações primeiro.
+</Callout>
+
+Para identificar qual limite está acionando gravações, execute:
+
+```sql
+FROM Metric SELECT sum(otelcol_icebergexporter_batches_flushed_by_reason)
+WHERE service.name = 'pipeline-control-gateway'
+FACET flush_reason SINCE 1 hour ago
+```
+
+Os valores `flush_reason` são `max_size`, `max_bytes`, `timeout` e `shutdown`.
+
+## Custo e tempo até ser consultável [#cost-time-until-queryable]
+
+Tanto o custo quanto o tempo até ser consultável dependem de uma coisa: com que frequência um grupo é gravado. Eles sempre se movem em direções opostas.
+
+| Frequência de gravação                               | Tempo até ser consultável | Custo de gravação do S3               |
+| ---------------------------------------------------- | ------------------------- | ------------------------------------- |
+| **Frequentemente** (grupos pequenos/intervalo curto) | Baixo                     | Mais alto — muitas gravações pequenas |
+| **Raramente** (grupos grandes/intervalo longo)       | Alto                      | Inferior                              |
+
+### Custo [#cost]
+
+Toda vez que um grupo é gravado, o <DNT>gateway</DNT> faz uma solicitação de gravação S3. Seu custo de gravação S3 é proporcional ao número de gravações:
+
+```
+cost ∝ number of writes = time period ÷ time between writes
+```
+
+Menos grupos, maiores → menos requests de gravação → menor custo. O tamanho que você pode definir com segurança para um grupo é limitado pela memória disponível do <DNT>gateway pod&apos;s</DNT>. Gravações mais frequentes também produzem mais arquivos pequenos, o que aumenta o trabalho de commit e compactação e pode resultar em consulta lenta até que a compactação acompanhe o ritmo.
+
+### Tempo até ser consultável [#time-until-queryable]
+
+O tempo até ser consultável é o tempo que um registro de log leva para se tornar consultável após ser gerado. É composto por:
+
+```
+Time until queryable ≈ time between writes   (accumulation — what you control)
+              + ~5 seconds     (S3 write, notification, and commit — roughly fixed)
+```
+
+A parte que você controla com essas configurações é o primeiro termo — quanto tempo um registro aguarda antes que seu grupo seja gravado. Os outros dois termos são praticamente fixos e não são ajustados aqui.
+
+## Configure suas configurações [#configure]
+
+Você define esses três valores dentro de um bloco `performance` em sua configuração simplificada em <DNT>Pipeline Control</DNT>. Há dois lugares onde você pode colocá-lo. Os valores são resolvidos **por campo** com esta precedência:
+
+**Valor da partição → valor de configuração → padrão integrado**
+
+Tudo o que você deixar sem definir passa para o próximo nível, terminando nos padrões integrados (`flush_interval: "5s"`, `max_batch_size: 25000`, `max_batch_bytes: 52428800`). Uma configuração que não define nada mantém o comportamento existente inalterado.
+
+### Por partição — na etapa `fedlogsExporter` [#per-partition]
+
+Defina `performance` no exportador de uma partição para ajustar apenas essa partição. Cada partição é preenchida previamente com os padrões. Altere apenas os valores que você deseja substituir.
+
+```yaml
+fedlogsExporter/<partitionId>:
+  performance:
+    flush_interval: "5s"
+    max_batch_size: 25000
+    max_batch_bytes: 52428800
+  config:
+    # ...storage / catalog / authentication — leave unchanged
+```
+
+### Por configuração — na etapa `split/Fedlogs` [#per-setup]
+
+Defina `performance` no roteador de partição da configuração para definir um fallback para a configuração. Como as partições são preenchidas previamente com todos os três valores, uma partição só recorre a um valor de configuração para um campo que você remove do bloco `performance` da partição.
+
+```yaml
+split/Fedlogs_<setupId>:
+  kind: "fedlogs_partition_routing"
+  performance:
+    flush_interval: "30s"
+    max_batch_size: 100000
+  # ...
+```
+
+### Exemplo de precedência [#precedence-example]
+
+Dados os dois blocos anteriores, a partição `<partitionId>` resolve para:
+
+* `flush_interval: "5s"` e `max_batch_size: 25000` — do bloco de partição
+* `max_batch_bytes: 52428800` — o padrão integrado (nenhum dos níveis o definiu)
+
+O bloco de configuração não tem efeito sobre `<partitionId>` porque todos os três campos estão definidos em seu bloco de partição. Para que um valor de configuração seja aplicado, remova o campo do bloco `performance` da partição. Uma partição com `flush_interval` removido, por exemplo, passaria para o `flush_interval: "30s"` da configuração.
+
+## Pontos de partida por volume [#starting-points]
+
+Os valores corretos dependem de quanto volume de logs um <DNT>gateway pod</DNT> processa. As tabelas aqui fornecem pontos de partida modelados para três níveis de volume, presumindo um tamanho médio de registro de -1,3 KB.
+
+Os números de gravações/dia são **por partição por pod**. Para estimar seu total: `total writes/day ≈ pods × partitions × 86,400 ÷ seconds between writes`. Os pod de gateway escalam automaticamente, portanto, seu volume por pod muda à medida que a frota escala. Verifique novamente qual limite está acionando gravações após eventos significativos de dimensionamento.
+
+<Callout variant="tip">
+Esses são **pontos de partida para ajuste**, não resultados garantidos. Monitore seu tempo real até ser consultável e os custos do S3 após aplicá-los, depois ajuste.
+</Callout>
+
+### Baixo volume — -1 MB/s por pod (-770 registros/s) [#low-volume]
+
+Em baixo volume, os registros se acumulam lentamente, portanto, o limite de tempo (`flush_interval`) é o que aciona as gravações. Ajustar as outras duas configurações tem pouco efeito neste volume.
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tempo entre gravações | -Tempo até ser consultável | Gravações S3/dia (por partição, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ---------------------- | -------------------------- | ---------------------------------------- |
+| **Menor latência** | 1s               | 5.000            | 50 MB             | -1s                    | -6s                        | Mais alto (-86k gravações/dia)           |
+| **Balanceado**     | 30 anos          | 25.000           | 50 MB             | -30s                   | -35s                       | Baixo (-2,9k gravações/dia)              |
+| **Menor custo**    | 60s              | 200.000          | 64 MB             | -60s                   | -65s                       | Mais baixo (-1,4k gravações/dia)         |
+
+### Volume médio — -5 MB/s por pod (-3.850 registros/s) [#medium-volume]
+
+Os lotes se enchem rapidamente, portanto, `max_batch_size` controla a liberação (e `max_batch_bytes` na extremidade de baixo custo).
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tempo entre gravações | -Tempo até ser consultável | Gravações S3/dia (por partição, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ---------------------- | -------------------------- | ---------------------------------------- |
+| **Menor latência** | 5s               | **5.000**        | 50 MB             | -1,3s                  | -6s                        | Mais alto (-66k gravações/dia)           |
+| **Balanceado**     | 30 anos          | **25.000**       | 50 MB             | -6,5s                  | -12s                       | Médio (-13k gravações/dia)               |
+| **Menor custo**    | 60s              | 200.000          | **64 MB**         | -13,4s                 | -18s                       | Mais baixo (-6,4k gravações/dia)         |
+
+### Alto volume — -10 MB/s por pod (-7.700 registros/s) [#high-volume]
+
+Mesmo padrão do volume médio: `max_batch_size` controla as configurações de menor latência, `max_batch_bytes` controla a configuração de menor custo. Gateways sob maior carga podem operar a taxas mais altas por pod. Comece a partir desta linha e verifique qual limite está acionando gravações.
+
+| Meta               | `flush_interval` | `max_batch_size` | `max_batch_bytes` | -Tempo entre gravações | -Tempo até ser consultável | Gravações S3/dia (por partição, por pod) |
+| ------------------ | ---------------- | ---------------- | ----------------- | ---------------------- | -------------------------- | ---------------------------------------- |
+| **Menor latência** | 5s               | **5.000**        | 50 MB             | -0,65s                 | -6s                        | Mais alto (-133k gravações/dia)          |
+| **Balanceado**     | 30 anos          | **25.000**       | 50 MB             | -3,25s                 | -8s                        | Médio (-27k gravações/dia)               |
+| **Menor custo**    | 60s              | 200.000          | **64 MB**         | -6,7s                  | -12s                       | Mais baixo (-13k gravações/dia)          |
