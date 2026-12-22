@@ -1,0 +1,267 @@
+---
+title: 설정 상태 모니터링
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Monitoring
+metaDescription: 'Check the health of your Federated Logs setups, the Flink job that commits your log files, and the write-ahead log on your gateway pods.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+설정이 정상인지, 로그가 테이블에 커밋되고 있는지, 미리 쓰기 로그(WAL)가 작동하고 있는지 확인하려면 설정 상태 표시기, 설정 대시보드, Flink 작업 및 게이트웨이가 보고하는 메트릭을 사용하십시오.
+
+## 설정 상태 모니터링 [#health]
+
+[<DNT>Federated Logs</DNT> 홈 페이지](https://one.newrelic.com/logger/federated-logs)에서 각 설정은 상태 표시기인 <DNT>**Healthy**</DNT> 또는 <DNT>**Degraded**</DNT>을(를) 표시합니다. 이 표시기는 [엔드투엔드 테스트](/docs/logs/federated-logs/set-up-and-configure-federated-logs#test-setup)의 결과를 기반으로 합니다. 하이픈은 현재 해당 설정에 대한 상태 데이터를 사용할 수 없음을 의미합니다. <DNT>**Degraded**</DNT> 설정을 <DNT>**Healthy**</DNT> 상태로 되돌리려면 [<DNT>Federated Logs</DNT>문제 해결](/docs/logs/federated-logs/troubleshooting#setup-degraded)을 참조하십시오.
+
+파이프라인의 상태를 자세히 확인하려면 [dashboards\[대시보드\]](https://one.newrelic.com/dashboards)로 이동하여 `Federated Logs - <YOUR_SETUP_NAME>`을(를) 찾으십시오. 이는 로그 수집부터 <DNT>Pipeline Control gateway</DNT>, S3, SQS 및 Flink를 거쳐 Iceberg 테이블에 이르는 경로를 다룹니다. [리소스를 프로비저닝](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources)할 때 `federated-logs.tf`에서 `enable_dashboard`을(를) `false` (으)로 설정하지 않으면 Terraform이 기본적으로 이를 생성합니다.
+
+## Flink 작업 상태 모니터링 [#monitor-flink-job-health]
+
+Flink 작업은 `data-processing.tf`이(가) 생성하는 아파치 Flink 애플리케이션용 관리형 서비스입니다. 새 파일당 하나의 대기열 메시지를 읽고 파일을 테이블에 커밋합니다. Flink 작업은 배치를 커밋하거나 커밋에 실패할 때마다 `iceberg.commit.` 접두사가 붙은 메트릭을 계정에 보고합니다.
+
+AWS에서 이러한 리소스를 찾으려면 다음 이름을 사용하십시오(여기서 `<prefix>`은(는) `newrelic-fed-logs-fleet-<fleet_name>`입니다):
+
+* Flink 애플리케이션: `<prefix>-flink-application`
+* 대기열: `<prefix>-flink-sqs-queue`
+* Dead-letter queue \[데드 레터 큐]: `<prefix>-flink-sqs-dlq`
+
+<Callout variant="important">
+백로그를 지우기 위해 대기열이나 데드 레터 대기열을 비우지 마십시오. 파일이 S3에 남아 있지만 커밋되지 않으므로, 해당 로그를 쿼리할 수 없습니다.
+</Callout>
+
+* 설정별 커밋 및 실패를 확인하려면 다음 쿼리를 실행하십시오:
+
+  ```sql
+  FROM Metric SELECT
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 1) AS 'Successful batches',
+    filter(count(iceberg.commit.success), WHERE iceberg.commit.success = 0) AS 'Failed batches',
+    average(iceberg.commit.duration_ms) AS 'Avg commit (ms)',
+    average(iceberg.commit.e2e_latency_ms) AS 'Avg end-to-end latency (ms)'
+  WHERE service.name = 'flink-iceberg-commit-worker'
+  FACET setupName SINCE 1 hour ago
+  ```
+
+  정상적인 설정에서는 로그가 유입되는 동안 **Failed batches** \[실패한 배치]가 0으로 표시되고 **Successful batches** \[성공한 배치] 수가 안정적으로 유지됩니다.
+
+* 배치가 실패한 이유를 식별하려면 실패를 원인별로 그룹화하십시오:
+
+  ```sql
+  FROM Metric SELECT count(iceberg.commit.success), latest(errorMessage)
+  WHERE service.name = 'flink-iceberg-commit-worker' AND iceberg.commit.success = 0
+  FACET errorCategory, setupName SINCE 1 hour ago
+  ```
+
+  이러한 쿼리 결과를 해석하거나 직접 쿼리 및 공지 조건을 작성하려면 다음 메트릭 정의를 사용하십시오.
+
+  <table>
+  <thead>
+  <tr>
+  <th>
+  미터법
+  </th>
+
+  <th>
+  설명
+  </th>
+  </tr>
+  </thead>
+
+  <tbody>
+  <tr>
+  <td>
+  `iceberg.commit.success`
+  </td>
+
+  <td>
+  `1` 커밋된 배치의 경우, 실패한 배치의 경우 `0`
+  </td>
+  </tr>
+
+  <tr>
+  <td>
+  `iceberg.commit.duration_ms`
+  </td>
+
+  <td>
+  테이블에 커밋을 작성하는 데 소요된 시간
+  </td>
+  </tr>
+
+  <tr>
+  <td>
+  `iceberg.commit.e2e_latency_ms`
+  </td>
+
+  <td>
+  로그 수집부터 커밋까지의 시간
+  </td>
+  </tr>
+  </tbody>
+  </table>
+
+  쿼리에서 이러한 메트릭을 필터링하거나 그룹화하려면 `tableId`, `setupId`, `setupName`, `fleetId` 또는 `fleetName`을(를) 사용하십시오. 원인별로 실패한 배치를 필터링하거나 그룹화하려면 `errorCategory` 또는 `errorMessage`을(를) 사용하십시오.
+
+  로그가 유입되는 동안에도 일부 배치는 실패할 수 있으며, **Failed batches** \[실패한 배치]가 그 숫자를 보여줍니다. 원인을 찾고 해결하려면 [Flink 작업 문제](/docs/logs/federated-logs/troubleshooting#flink-job-issues)를 참조하십시오.
+
+## WAL 상태 모니터링 [#monitor-wal-health]
+
+[WAL](/docs/logs/federated-logs/write-ahead-log)을 활성화하면 게이트웨이는 `otelcol_icebergexporter_wal_` 접두사가 붙은 WAL 상태 메트릭을 보고합니다. 모든 게이트웨이 파드를 확인하려면 다음 쿼리를 실행하십시오:
+
+```sql
+FROM Metric SELECT
+  max(otelcol_icebergexporter_wal_degraded)                           AS 'Degraded',
+  max(otelcol_icebergexporter_wal_disk_usage_ratio) * 100             AS 'Disk used %',
+  max(otelcol_icebergexporter_wal_pending_segments)                   AS 'Pending segments',
+  max(otelcol_icebergexporter_wal_oldest_pending_segment_age_seconds) AS 'Oldest pending (s)',
+  max(otelcol_icebergexporter_wal_quarantined_segments)               AS 'Quarantined segments',
+  max(otelcol_icebergexporter_wal_shutdown_undrained_segments)        AS 'Undrained at shutdown'
+WHERE clusterName = 'YOUR_CLUSTER_NAME'
+FACET podName SINCE 1 hour ago
+```
+
+이러한 쿼리 결과를 해석하거나 직접 쿼리 및 공지 조건을 작성하려면 다음 메트릭 정의 및 정상 값을 사용하십시오:
+
+<table>
+<thead>
+<tr>
+<th>
+미터법
+</th>
+
+<th>
+설명
+</th>
+
+<th>
+가치
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`wal_degraded`
+</td>
+
+<td>
+WAL 열기에 실패하여 게이트웨이가 인메모리 버퍼로 폴백되었는지 여부
+</td>
+
+<td>
+* `0`: 정상
+* `1`: 저하됨. WAL이 활성화되었지만 열 수 없으므로 내구성이 꺼져 있습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_disk_usage_ratio`
+</td>
+
+<td>
+사용 중인 WAL 볼륨 비율
+</td>
+
+<td>
+* `disk_high_watermark` 미만: 정상
+* `disk_high_watermark`에서: 게이트웨이가 재시도 가능한 503 또는 UNAVAILABLE로 새 레코드를 거부합니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_pending_segments`
+</td>
+
+<td>
+S3에 업로드 대기 중인 디스크의 세그먼트
+</td>
+
+<td>
+* `0` `1`까지: 정상
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_oldest_pending_segment_age_seconds`
+</td>
+
+<td>
+가장 오래 대기 중인 세그먼트가 디스크에 머문 시간
+</td>
+
+<td>
+* 약 1초 미만: 정상
+* 증가 중: S3로의 업로드가 따라가지 못하고 있습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_quarantined_segments`
+</td>
+
+<td>
+게이트웨이가 재시도를 중지한 세그먼트
+</td>
+
+<td>
+* `0`: 정상
+* `0` 이상: 해당 세그먼트의 레코드는 여전히 디스크에 있지만 S3에는 도달하지 않습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`wal_shutdown_undrained_segments`
+</td>
+
+<td>
+파드가 종료될 때 여전히 디스크에 있는 세그먼트
+</td>
+
+<td>
+* `0`: 정상
+* `0` 초과: 해당 세그먼트의 레코드가 손실됩니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`append_errors` -와 함께 `error_type = 'wal_disk_watermark'`
+</td>
+
+<td>
+디스크가 워터마크에 도달하여 거부된 레코드
+</td>
+
+<td />
+</tr>
+</tbody>
+</table>
+
+쿼리에서 이러한 메트릭을 필터링하거나 그룹화하려면 `clusterName`, `podName`, `exporter` 또는 `service.version`을(를) 사용하십시오.
+
+파드가 저하된 경우 [미리 쓰기 로그 문제](/docs/logs/federated-logs/troubleshooting#wal-issues)를 참조하여 원인을 찾고 해결하십시오.
+
+## 관련 기사 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federated 로그 문제 해결" path="/docs/logs/federated-logs/troubleshooting">
+설정, 운영, Flink 작업 및 미리 쓰기 로그 문제를 진단하고 해결하십시오.
+</DocTile>
+
+<DocTile title="Federated 로그용 Write-Ahead Log" path="/docs/logs/federated-logs/write-ahead-log">
+프로세스 충돌로 인해 로그가 S3에 도달하기 전에 손실되지 않도록 게이트웨이 파드에 로컬 디스크 버퍼를 추가하십시오.
+</DocTile>
+
+<DocTile title="Federated 로그 설정 및 구성" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federated 로그 파이프라인을 설정하고, AWS 리소스를 프로비저닝하며, 데이터가 흐르고 있는지 확인하십시오.
+</DocTile>
+</DocTiles>

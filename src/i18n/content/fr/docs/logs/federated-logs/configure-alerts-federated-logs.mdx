@@ -1,0 +1,1028 @@
+---
+title: Configurer les alertes pour les logs fédérés
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+  - Alerts
+  - Monitoring
+  - AWS
+  - Terraform
+metaDescription: 'Create alerts for Federated Logs with Terraform. Get notified about Pipeline Control gateway, Flink queue, and Glue optimizer failures.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Pour être notifié des problèmes dans vos configurations <DNT>Federated Logs</DNT>, créez des alertes pour <DNT>Pipeline Control gateway</DNT>, <DNT>Flink</DNT>, et les tâches Glue. Le gateway écrit vos logs dans S3. <DNT>Flink</DNT> valide les fichiers de log pour que vous puissiez exécuter une requête sur ces derniers. Les tâches Glue en arrière-plan maintiennent la table Iceberg de chaque configuration en bon état. Les métriques du gateway atteignent déjà New Relic. AWS publie les métriques de la file d’attente <DNT>Flink</DNT> et des tâches Glue sur CloudWatch, de sorte qu’elles n’atteignent pas New Relic par elles-mêmes. Cette page vous guide pour envoyer ces métriques à New Relic avec les flux de métriques CloudWatch, et pour configurer 11 alertes avec <DNT>Terraform</DNT>. Ces alertes Glue ne couvrent pas la tâche quotidienne qui supprime les logs plus anciens que votre période de rétention.
+
+Cette page explique également comment vérifier que les trois types de métriques arrivent, et ce qu’il faut faire lorsque chaque alerte se déclenche. Utilisez ces alertes comme point de départ, et modifiez-les pour répondre à vos besoins.
+
+## Prérequis [#prerequisites]
+
+Avant de créer les alertes, vérifiez les éléments suivants :
+
+* <DNT>Pipeline Control gateway</DNT> est installé dans chaque cluster et envoie ses métriques au compte New Relic où vous créez les alertes. Les alertes de gateway utilisent ces métriques.
+* Le [fournisseur New Relic <DNT>Terraform</DNT> ](/docs/infrastructure-as-code/terraform/terraform-intro)est configuré dans votre module racine.
+
+## Envoyer des métriques à New Relic [#send-metrics]
+
+Pour obtenir les métriques de la file d’attente <DNT>Flink</DNT> et de Glue dans New Relic :
+
+* Configurez les flux de métriques CloudWatch dans chaque compte et région AWS où se trouvent les ressources AWS de vos environnements. Pour obtenir des instructions, consultez [Intégrer via CloudFormation et le flux de métriques CloudWatch](/docs/infrastructure/amazon-integrations/aws-integration-for-metrics/via-cloudformation-cwms).
+* Si un flux utilise des filtres d&apos;espace de nommage, incluez l&apos;espace de nommage `AWS/SQS` pour les alertes de file d&apos;attente <DNT>Flink</DNT>, et l&apos;espace de nommage `AWS/Glue` pour les alertes de l&apos;optimiseur Glue.
+
+## Vérifiez que les métriques atteignent New Relic [#verify-metrics]
+
+Avant de créer les alertes, vérifiez que les métriques arrivent dans votre compte New Relic. Si une requête ne renvoie aucun résultat, passez en revue les [prérequis](#prerequisites) et [Envoyer des métriques à New Relic](#send-metrics).
+
+### Métriques du gateway [#verify-gateway-metrics]
+
+Pour tester que les métriques du gateway arrivent dans votre compte New Relic, exécutez la requête suivante :
+
+```sql
+SELECT count(*) FROM Metric
+WHERE metricName IN ('otelcol_nrreceiver_health_status', 'otelcol_icebergexporter_files_written', 'otelcol_icebergexporter_pcg_total_latency_ms')
+AND service.name = 'pipeline-control-gateway'
+FACET metricName, clusterName
+SINCE 1 hour ago
+```
+
+La requête doit renvoyer les métriques suivantes pour chaque cluster de gateway qui envoie des logs à <DNT>Federated Logs</DNT>:
+
+* `otelcol_nrreceiver_health_status`
+* `otelcol_icebergexporter_files_written`
+* `otelcol_icebergexporter_pcg_total_latency_ms`
+
+Le gateway envoie les métriques suivantes uniquement en cas de problème :
+
+* `otelcol_icebergexporter_append_errors`
+* `otelcol_icebergexporter_s3_errors`
+
+### Métriques de file d’attente Flink [#verify-flink-metrics]
+
+Pour vérifier la file d’attente principale, exécutez la requête suivante :
+
+```sql
+SELECT max(aws.sqs.ApproximateAgeOfOldestMessage) FROM Metric
+WHERE aws.sqs.QueueName LIKE 'newrelic-fed-logs-fleet-%-flink-sqs-queue'
+FACET aws.sqs.QueueName
+SINCE 1 day ago
+```
+
+La requête doit renvoyer l’âge du message le plus ancien dans la file d’attente principale de chaque flotte, généralement inférieur à une minute.
+
+Pour vérifier la file d’attente de lettres mortes, exécutez la requête suivante :
+
+```sql
+SELECT max(aws.sqs.ApproximateNumberOfMessagesVisible) FROM Metric
+WHERE aws.sqs.QueueName LIKE 'newrelic-fed-logs-fleet-%-flink-sqs-dlq'
+FACET aws.sqs.QueueName
+SINCE 1 day ago
+```
+
+La requête devrait renvoyer le nombre de messages dans la file d&apos;attente de lettres mortes de chaque flotte, généralement 0.
+
+### Métriques Glue [#verify-glue-metrics]
+
+Pour tester que les métriques de l’optimiseur Glue arrivent dans votre compte New Relic, exécutez la requête suivante :
+
+```sql
+SELECT count(*) FROM Metric
+WHERE metricName LIKE 'aws.glue.Iceberg table %'
+FACET metricName, `aws.glue.DATABASE_NAME`
+SINCE 7 days ago
+```
+
+La requête doit renvoyer les métriques de réussite qu&apos;AWS publie à chaque exécution d&apos;une tâche.
+
+## Créez les alertes avec Terraform [#create-alerts]
+
+Pour être informé des problèmes dans vos environnements <DNT>Federated Logs</DNT>, créez 11 alertes sur trois services avec une configuration <DNT>Terraform</DNT>. Créez les alertes une fois pour chaque compte New Relic. Chaque condition vérifie chaque cluster, partition, file d&apos;attente de flotte, ou environnement individuellement, de sorte que les nouveaux soient couverts sans modification. Les seuils sont des valeurs d&apos;exemple. Ajustez le seuil, la durée, ou la requête NRQL dans chaque condition pour répondre à vos besoins d&apos;alerte.
+
+{/* Uncomment after the team confirms.
+These alerts evaluate your data continuously as it arrives. If you want to alert on data that doesn't change often, or on a result aggregated over a window of 6 hours or longer, such as log volume trends over an extended period, you can reach out to your account representative to opt into the Polling alert, which is currently available in Limited Preview.
+*/}
+
+Les 11 alertes sont réparties dans deux règles d’alerte :
+
+* `federated-logs-critical` présente les alertes de gateway en panne, d’échecs d’écriture, d’erreurs d’accès S3, et IAM, et de contre-pression prolongée, ainsi que toutes les alertes de file d’attente <DNT>Flink</DNT>, et de l’optimiseur Glue. Ces problèmes empêchent les logs d’atteindre votre table, ou affectent la santé de votre table.
+* `federated-logs-warning` présente les alertes de latence élevée du gateway et d&apos;arrêt de flux. Ces problèmes doivent être examinés rapidement. Ils peuvent être attendus, ou ils n’arrêtent pas les logs immédiatement.
+
+Le tableau suivant montre ce que chaque alerte monitore. Pour savoir quand chaque alerte se déclenche, reportez-vous à [Répondre à une alerte de gateway](#respond-to-gateway-alert), [Répondre à une alerte de file d’attente Flink](#respond-to-flink-alert), et [Répondre à une alerte de tâche Glue](#respond-to-glue-alert).
+
+<table>
+<thead>
+<tr>
+<th>
+Alerte
+</th>
+
+<th>
+Service
+</th>
+
+<th>
+Ce qu’il monitore
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Gateway hors service
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Rapports de métrique pour chaque cluster de gateway
+</td>
+</tr>
+
+<tr>
+<td>
+Échecs d&apos;écriture
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Échecs d&apos;écriture de lots de logs pour chaque cluster
+</td>
+</tr>
+
+<tr>
+<td>
+Erreurs d’accès S3 et IAM
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Erreurs de permission S3 et de rôle d’écriture
+</td>
+</tr>
+
+<tr>
+<td>
+Contre-pression soutenue
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Données entrantes que le gateway rejette
+</td>
+</tr>
+
+<tr>
+<td>
+Latence élevée du gateway
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Temps P99 passé par les logs dans le gateway avant d’atteindre S3
+</td>
+</tr>
+
+<tr>
+<td>
+Flux arrêté
+</td>
+
+<td>
+Porte
+</td>
+
+<td>
+Fichiers écrits pour chaque partition
+</td>
+</tr>
+
+<tr>
+<td>
+Messages en retard
+</td>
+
+<td>
+<DNT>Flink</DNT> file d&apos;attente
+</td>
+
+<td>
+Âge du message le plus ancien dans la file d’attente principale de chaque flotte
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>Flink</DNT> file d’attente de lettres mortes
+</td>
+
+<td>
+<DNT>Flink</DNT> file d&apos;attente
+</td>
+
+<td>
+Messages dans la file d’attente de lettres mortes de chaque flotte
+</td>
+</tr>
+
+<tr>
+<td>
+Échec de compactage Glue
+</td>
+
+<td>
+Optimiseur Glue
+</td>
+
+<td>
+Échecs de la tâche de compactage pour chaque environnement
+</td>
+</tr>
+
+<tr>
+<td>
+Échec de la rétention des snapshots Glue
+</td>
+
+<td>
+Optimiseur Glue
+</td>
+
+<td>
+Échecs de la tâche de rétention pour chaque environnement
+</td>
+</tr>
+
+<tr>
+<td>
+Échec de la suppression des fichiers orphelins Glue
+</td>
+
+<td>
+Optimiseur Glue
+</td>
+
+<td>
+Échecs de la tâche de suppression des fichiers orphelins pour chaque environnement
+</td>
+</tr>
+</tbody>
+</table>
+
+<Steps>
+<Step>
+### Copiez la configuration [#copy-configuration]
+
+Pour créer les 11 alertes, copiez la configuration suivante dans votre configuration <DNT>Terraform</DNT>. Cela crée deux règles d&apos;alerte.
+
+<CollapserGroup>
+<Collapser id="complete-terraform-configuration" title="Configuration Terraform complète">
+```hcl
+locals {
+  nr_account_id = <YOUR_NEW_RELIC_ACCOUNT_ID>
+
+  # Optional. "" covers every PCG cluster / every fleet in the account.
+  cluster_filter = ""
+  queue_filter   = ""
+}
+
+resource "newrelic_alert_policy" "federated_logs_critical" {
+  account_id          = local.nr_account_id
+  name                = "federated-logs-critical"
+  incident_preference = "PER_CONDITION"
+}
+
+resource "newrelic_alert_policy" "federated_logs_warning" {
+  account_id          = local.nr_account_id
+  name                = "federated-logs-warning"
+  incident_preference = "PER_CONDITION"
+}
+
+# Gateway alerts
+# PCG down. Only running pods send this metric, so the condition fires on loss of signal.
+resource "newrelic_nrql_alert_condition" "pcg_down" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-pcg-down"
+  type               = "static"
+  enabled            = true
+  description        = "No PCG pod in this cluster has reported for 5 minutes: PCG is down or can't send metrics to New Relic. Check the PCG deployment, pods and license key. Expected if the cluster was removed on purpose."
+  aggregation_window = 60
+  aggregation_method = "event_flow"
+  aggregation_delay  = 120
+
+  expiration_duration            = 300
+  open_violation_on_expiration   = true
+  close_violations_on_expiration = false
+
+  nrql {
+    query = "SELECT uniqueCount(podName) FROM Metric WHERE metricName = 'otelcol_nrreceiver_health_status' AND service.name = 'pipeline-control-gateway' ${local.cluster_filter} FACET clusterName"
+  }
+
+  critical {
+    operator              = "below"
+    threshold             = 1
+    threshold_duration    = 300
+    threshold_occurrences = "all"
+  }
+}
+
+# Write failures. Looks at 5-minute periods, so failures that come and go still open an incident.
+resource "newrelic_nrql_alert_condition" "write_failures" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-pcg-write-failures"
+  type               = "static"
+  enabled            = true
+  description        = "PCG failed to write log batches in this cluster in every 5-minute period for 10 minutes. Check error_type; for s3_write_error see the S3/IAM alert."
+  aggregation_window = 300
+  aggregation_method = "event_timer"
+  aggregation_timer  = 120
+
+  expiration_duration            = 600
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT sum(otelcol_icebergexporter_append_errors) FROM Metric WHERE metricName = 'otelcol_icebergexporter_append_errors' AND service.name = 'pipeline-control-gateway' ${local.cluster_filter} FACET clusterName, error_type"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 0
+    threshold_duration    = 600
+    threshold_occurrences = "all"
+  }
+}
+
+# S3 / IAM access errors
+resource "newrelic_nrql_alert_condition" "s3_iam_errors" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-pcg-s3-iam-access-errors"
+  type               = "static"
+  enabled            = true
+  description        = "PCG is denied access to S3 or can't assume the writer role. Fix the IAM role, trust policy, bucket policy or KMS key policy."
+  aggregation_window = 300
+  aggregation_method = "event_timer"
+  aggregation_timer  = 120
+
+  expiration_duration            = 600
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT sum(otelcol_icebergexporter_s3_errors) FROM Metric WHERE metricName = 'otelcol_icebergexporter_s3_errors' AND service.name = 'pipeline-control-gateway' AND error_type IN ('s3_permission', 'iam_assume_role_failure') ${local.cluster_filter} FACET clusterName, error_type"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 0
+    threshold_duration    = 300
+    threshold_occurrences = "all"
+  }
+}
+
+# Sustained backpressure. PCG sends this metric every minute, with a value of 0
+# when it rejects nothing, so the incident closes when the value returns to 0.
+resource "newrelic_nrql_alert_condition" "backpressure" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-pcg-sustained-backpressure"
+  type               = "static"
+  enabled            = true
+  description        = "PCG has been rejecting incoming data for 10 minutes; senders may start dropping logs. reason=cpu/memory: raise limits or HPA maxReplicas. reason=queue_depth: scale out and check S3 latency."
+  aggregation_window = 60
+  aggregation_method = "event_timer"
+  aggregation_timer  = 60
+
+  expiration_duration            = 600
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT max(pcg_backpressure_active) FROM Metric WHERE metricName = 'pcg_backpressure_active' AND service.name = 'pipeline-control-gateway' ${local.cluster_filter} FACET clusterName, reason"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 0
+    threshold_duration    = 600
+    threshold_occurrences = "all"
+  }
+}
+
+# High PCG latency
+resource "newrelic_nrql_alert_condition" "high_latency" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_warning.id
+  name               = "federated-logs-pcg-high-latency"
+  type               = "static"
+  enabled            = true
+  description        = "P99 time logs spend in PCG before reaching S3 is above 30 s for 15 minutes. Scale out PCG, then check S3 throttling. Keep the threshold above your configured flush timeout."
+  aggregation_window = 60
+  aggregation_method = "event_flow"
+  aggregation_delay  = 120
+
+  expiration_duration            = 600
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT percentile(otelcol_icebergexporter_pcg_total_latency_ms, 99) FROM Metric WHERE metricName = 'otelcol_icebergexporter_pcg_total_latency_ms' AND service.name = 'pipeline-control-gateway' ${local.cluster_filter} FACET clusterName"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 30000 # milliseconds
+    threshold_duration    = 900
+    threshold_occurrences = "all"
+  }
+}
+
+# Flow stopped. PCG reports 0 for partitions that receive no logs, so this fires on real zeros.
+resource "newrelic_nrql_alert_condition" "flow_stopped" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_warning.id
+  name               = "federated-logs-pcg-flow-stopped"
+  type               = "static"
+  enabled            = true
+  description        = "PCG wrote no files for this partition for 15 minutes. Check log sources and routing rules. Expected for partitions that are idle on purpose."
+  aggregation_window = 60
+  aggregation_method = "event_flow"
+  aggregation_delay  = 120
+
+  expiration_duration            = 600
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT sum(otelcol_icebergexporter_files_written) FROM Metric WHERE metricName = 'otelcol_icebergexporter_files_written' AND service.name = 'pipeline-control-gateway' ${local.cluster_filter} FACET clusterName, exporter"
+  }
+
+  critical {
+    operator              = "below_or_equals"
+    threshold             = 0
+    threshold_duration    = 900
+    threshold_occurrences = "all"
+  }
+}
+
+# Flink queue alerts
+# Late messages. The metric stream delivers SQS metrics in delayed batches,
+# and an idle queue or a stream gap is not a Flink outage.
+resource "newrelic_nrql_alert_condition" "late_messages" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-late-messages"
+  type               = "static"
+  enabled            = true
+  description        = "The oldest message in this fleet's Flink SQS queue is older than 5 minutes: new logs are in S3 but not yet queryable. Check the dead-letter queue and Flink logs for commit errors, then the Flink application status and restarts, then whether messages are piling up in the queue."
+  aggregation_window = 60
+  aggregation_method = "event_timer"
+  aggregation_timer  = 180
+
+  expiration_duration            = 1800
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT max(aws.sqs.ApproximateAgeOfOldestMessage) FROM Metric WHERE aws.sqs.QueueName LIKE 'newrelic-fed-logs-fleet-%-flink-sqs-queue' ${local.queue_filter} FACET aws.sqs.QueueName"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 300 # seconds: the default SQS visibility timeout. If you changed sqs_visibility_timeout, use that value.
+    threshold_duration    = 300
+    threshold_occurrences = "all"
+  }
+}
+
+# Flink dead-letter queue. Each message is a log file that Flink didn't commit after three receives.
+resource "newrelic_nrql_alert_condition" "dlq_messages" {
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-flink-dlq-messages"
+  type               = "static"
+  enabled            = true
+  description        = "This fleet's Flink dead-letter queue has messages: these log files failed to commit and won't become queryable. Check the Flink application logs for the error, fix it, then move the messages back to the main queue."
+  aggregation_window = 300
+  aggregation_method = "event_timer"
+  aggregation_timer  = 180
+
+  expiration_duration            = 1800
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT max(aws.sqs.ApproximateNumberOfMessagesVisible) FROM Metric WHERE aws.sqs.QueueName LIKE 'newrelic-fed-logs-fleet-%-flink-sqs-dlq' ${local.queue_filter} FACET aws.sqs.QueueName"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 0
+    threshold_duration    = 300
+    threshold_occurrences = "all"
+  }
+}
+
+# Glue optimizer alerts
+# Glue optimizer job failures (one condition per job type).
+# If no new data arrives, the incident closes 24 hours after the last data point.
+resource "newrelic_nrql_alert_condition" "federated_logs_glue_failures" {
+  for_each = {
+    compaction         = "aws.glue.Iceberg table compaction failure"
+    snapshot_retention = "aws.glue.Iceberg table retention failure"
+    orphan_deletion    = "aws.glue.Iceberg table orphan_file_deletion failure"
+  }
+
+  account_id         = local.nr_account_id
+  policy_id          = newrelic_alert_policy.federated_logs_critical.id
+  name               = "federated-logs-glue-${each.key}-failures"
+  type               = "static"
+  enabled            = true
+  aggregation_window = 900           # 15 minutes in seconds
+  aggregation_method = "event_timer" # suited to infrequent data like job failures
+  aggregation_timer  = 120           # evaluate 2 minutes after the last data point arrives
+
+  expiration_duration            = 86400 # 24 hours
+  open_violation_on_expiration   = false
+  close_violations_on_expiration = true
+
+  nrql {
+    query = "SELECT sum(`${each.value}`) FROM Metric WHERE `aws.glue.DATABASE_NAME` LIKE 'newrelic_fed_logs_%' FACET `aws.glue.DATABASE_NAME`"
+  }
+
+  critical {
+    operator              = "above"
+    threshold             = 0
+    threshold_duration    = 900
+    threshold_occurrences = "at_least_once"
+  }
+}
+```
+</Collapser>
+</CollapserGroup>
+</Step>
+
+<Step>
+### Mettre à jour les valeurs [#update-values]
+
+Pour définir votre compte et vos valeurs, mettez à jour la configuration :
+
+* Remplacez `<YOUR_NEW_RELIC_ACCOUNT_ID>` par votre identifiant de compte New Relic.
+* Pour limiter les alertes du gateway à certains clusters, définissez `cluster_filter`. Par exemple, `"AND clusterName IN ('cluster-a', 'cluster-b')"`.
+* Pour limiter les alertes de file d’attente <DNT>Flink</DNT> à certaines flottes, définissez `queue_filter`. Par exemple, `"AND aws.sqs.QueueName LIKE 'newrelic-fed-logs-fleet-<NAME>-flink-%'"`. Remplacez `<NAME>` par la partie de votre nom de file d’attente située entre `newrelic-fed-logs-fleet-` et `-flink`. Pour lister vos noms de file d’attente, exécutez la première requête dans [Métriques de file d’attente Flink](#verify-flink-metrics).
+
+#### Examinez comment les alertes se comportent [#alert-behavior]
+
+Avant d’appliquer la configuration, examinez comment les alertes pour chaque service se comportent.
+
+<CollapserGroup>
+<Collapser id="gateway-alerts-behavior" title="Alertes de gateway">
+Les alertes de gateway se comportent comme suit :
+
+* Les alertes de gateway en panne, et de contre-pression prolongée utilisent des métriques que chaque gateway envoie. Cela inclut les gateways qui n’envoient pas de log à <DNT>Federated Logs</DNT>. Pour exclure ces gateways, définissez `cluster_filter`.
+* Le gateway écrit la plupart des fichiers lorsque le délai d’expiration de vidage se termine, de sorte que la latence normale est proche de votre délai d’expiration de vidage. Définissez le seuil de latence élevée du gateway au moins 20 secondes au-dessus de celui-ci. Sinon, l&apos;alerte se déclenche pendant le fonctionnement normal.
+</Collapser>
+
+<Collapser id="flink-queue-alerts-behavior" title="Alertes de file d'attente Flink">
+Les alertes de file d’attente <DNT>Flink</DNT> se comportent comme suit :
+
+* Le flux de métriques envoie <DNT>Flink</DNT> métriques de file d’attente par lots différés. Une file d’attente inactive ou une courte interruption dans le flux ne signifie pas que <DNT>Flink</DNT> est en panne. Lorsque les données s’arrêtent, la condition de messages en retard ferme tout incident ouvert au lieu d’en ouvrir un nouveau.
+* L’alerte de messages en retard ne peut pas détecter les fichiers dans la file d’attente des lettres mortes, car ils ne sont plus dans la file d’attente principale. Ces logs ne deviennent interrogeables que lorsque vous corrigez le problème, et que vous replacez les messages dans la file d’attente principale.
+</Collapser>
+
+<Collapser id="glue-optimizer-alerts-behavior" title="Alertes de l'optimiseur Glue">
+Les alertes de l&apos;optimiseur Glue se comportent comme suit :
+
+* Les alertes Glue n’examinent que les bases de données Glue dont les noms commencent par `newrelic_fed_logs_`. C’est le préfixe qu’utilise chaque configuration <DNT>Federated Logs</DNT>. Chaque configuration possède sa propre base de données, donc chaque incident nomme la base de données, et, à travers elle, la configuration où la tâche a échoué.
+* Si aucune nouvelle donnée n&apos;arrive, l&apos;incident se clôture 24 heures après le dernier point de données.
+* Le seuil s’applique à chaque configuration séparément. Par exemple, avec un seuil d’échec de 5, les configurations qui indiquent 2, 4, 3, 1, et 2 échecs ne déclenchent pas d’alerte, même si elles totalisent 12 pour le compte.
+* Après quatre échecs consécutifs de compactage, AWS Glue cesse de réessayer la tâche. Plus aucun point de données d’échec n’arrive, l’incident peut donc se clôturer alors que rien n’est compacté. Après avoir corrigé la cause, [réactivez l’optimiseur](https://docs.aws.amazon.com/glue/latest/dg/compaction-management.html) pour reprendre le compactage. Ne fermez pas l’incident tant qu’une exécution de compactage n’a pas réussi.
+</Collapser>
+</CollapserGroup>
+</Step>
+
+<Step>
+### Supprimez les alertes dont vous n&apos;avez pas besoin (facultatif) [#remove-alerts]
+
+Pour exclure une alerte, supprimez son bloc de ressources `newrelic_nrql_alert_condition` de la configuration. Pour exclure une alerte Glue, supprimez son entrée de la map `for_each`. Si vous supprimez toutes les conditions d&apos;une stratégie, supprimez également la ressource `newrelic_alert_policy` de cette stratégie.
+</Step>
+
+<Step>
+### Appliquer la configuration [#apply-configuration]
+
+Pour créer les alertes, exécutez la configuration <DNT>Terraform</DNT> depuis le module racine où vous avez configuré le fournisseur New Relic :
+
+```bash
+terraform init
+terraform plan
+terraform apply
+```
+</Step>
+</Steps>
+
+## Répondez à une alerte de gateway [#respond-to-gateway-alert]
+
+Le <DNT>Pipeline Control gateway</DNT> est la première étape qui traite vos logs. Lorsqu’il est en panne, qu’il ne peut pas écrire sur S3, qu’il est surchargé, ou qu’il est lent, les logs cessent d’atteindre votre stockage, ou arrivent en retard. Le gateway envoie des métriques à ce sujet à New Relic.
+
+Les alertes de gateway en panne, d&apos;échecs d&apos;écriture, d&apos;erreurs d&apos;accès S3 et IAM, et de contre-pression prolongée se trouvent dans la politique `federated-logs-critical`. Les alertes de latence élevée du gateway et d’arrêt de flux se trouvent dans la politique `federated-logs-warning`. Le tableau suivant montre quand chaque alerte se déclenche et ce que son incident indique.
+
+<table>
+<thead>
+<tr>
+<th>
+Alerte
+</th>
+
+<th>
+Se déclenche quand
+</th>
+
+<th>
+L&apos;incident indique
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Gateway hors service
+</td>
+
+<td>
+Aucun pod de gateway dans un cluster n&apos;a envoyé de métriques depuis 5 minutes.
+</td>
+
+<td>
+Cluster
+</td>
+</tr>
+
+<tr>
+<td>
+Échecs d&apos;écriture
+</td>
+
+<td>
+Le gateway ne parvient pas à écrire les lots de log dans un cluster dans chaque période de 5 minutes pendant 10 minutes.
+</td>
+
+<td>
+Cluster, type d’erreur
+</td>
+</tr>
+
+<tr>
+<td>
+Erreurs d’accès S3 et IAM
+</td>
+
+<td>
+S3 refuse l’accès, ou le gateway ne peut pas assumer son rôle d’écriture, au moins une fois dans une période de 5 minutes.
+</td>
+
+<td>
+Cluster, type d’erreur
+</td>
+</tr>
+
+<tr>
+<td>
+Contre-pression soutenue
+</td>
+
+<td>
+Le gateway rejette les données entrantes chaque minute pendant 10 minutes.
+</td>
+
+<td>
+Cluster, motif
+</td>
+</tr>
+
+<tr>
+<td>
+Latence élevée du gateway
+</td>
+
+<td>
+Le temps P99 entre la réception d’un log et son écriture dans S3 est supérieur à 30 secondes pendant 15 minutes.
+</td>
+
+<td>
+Cluster
+</td>
+</tr>
+
+<tr>
+<td>
+Flux arrêté
+</td>
+
+<td>
+Le gateway n’écrit aucun fichier pour une partition pendant 15 minutes.
+</td>
+
+<td>
+Cluster, partition
+</td>
+</tr>
+</tbody>
+</table>
+
+Lorsqu&apos;une alerte se déclenche, ouvrez l&apos;incident pour trouver où se situe le problème. Développez ensuite l’alerte qui s’est déclenchée pour trouver la cause.
+
+<CollapserGroup>
+<Collapser id="gateway-down" title="Gateway hors service">
+Pour trouver la cause, vérifiez le statut, les événements, et les redémarrages du déploiement du gateway, et des pods. Si les pods sont en cours d’exécution, vérifiez la clé de licence, et le chemin réseau vers New Relic.
+
+Cette alerte se déclenche uniquement lorsque chaque pod de gateway dans un cluster cesse d’envoyer des données. Elle se déclenche également lorsque le gateway fonctionne, mais qu’elle ne peut pas envoyer de métriques à New Relic, et lorsque vous supprimez délibérément un cluster. Fermez ce dernier type d’incident manuellement.
+</Collapser>
+
+<Collapser id="write-failures" title="Échecs d'écriture">
+Pour trouver la cause, vérifiez le type d’erreur. Pour `s3_write_error`, la cause se trouve dans l’alerte des erreurs d’accès S3 et IAM.
+
+Cette alerte examine des périodes de 5 minutes, de sorte que les défaillances intermittentes ouvrent tout de même un incident. Elle détecte également les échecs d’écriture qui ne sont pas des problèmes d’autorisation, comme les erreurs réseau ou le bridage.
+</Collapser>
+
+<Collapser id="s3-iam-errors" title="Erreurs d’accès S3 et IAM">
+Pour corriger la cause, mettez à jour les autorisations ou la politique d’approbation du rôle d’écriture, la politique du bucket, ou la politique de la clé KMS.
+
+Si le gateway perd les permissions S3, cette alerte s&apos;ouvre en premier, puis les échecs d&apos;écriture, puis le flux arrêté si le problème persiste. Commencez par cette alerte, car elle indique la solution.
+</Collapser>
+
+<Collapser id="sustained-backpressure" title="Contre-pression soutenue">
+Pour corriger la cause, effectuez les actions suivantes en fonction de la raison dans l&apos;incident :
+
+* Pour la raison `cpu`, ou `memory`, augmentez les limites du pod, ou le nombre maximal de réplicas HPA.
+* Pour la raison `queue_depth`, ajoutez des réplicas, et vérifiez la latence S3.
+
+Le gateway envoie cette métrique chaque minute, avec une valeur de 0 lorsqu’elle ne rejette rien, donc l’incident se ferme lorsque la valeur revient à 0.
+</Collapser>
+
+<Collapser id="high-gateway-latency" title="Latence élevée du gateway">
+Pour corriger la cause, ajoutez des réplicas, puis vérifiez la limitation S3.
+</Collapser>
+
+<Collapser id="flow-stopped" title="Flux arrêté">
+Pour trouver la cause, vérifiez vos sources de log et les règles de routage pour la partition.
+
+Le gateway indique 0 pour les partitions qui ne reçoivent aucun log, donc cette alerte se déclenche sur de vrais zéros. Elle se déclenche également pour les partitions qui sont intentionnellement silencieuses, telles que les partitions de test ou les sources qui envoient uniquement des logs pendant les heures de travail. Pour les exclure, ajoutez `AND exporter NOT IN ('iceberg/<PARTITION_ID>')` à la requête, ou désactivez la condition.
+
+Le gateway ne signale `otelcol_icebergexporter_files_written` pour une partition qu’après qu’un pod y a écrit un fichier. Si tous les pods de gateway d’un cluster redémarrent, par exemple au moment de déployer ou de modifier une configuration, et qu’une partition ne reçoit aucun log par la suite, il n’y a aucune donnée à vérifier pour cette alerte. Après avoir fini de déployer ou de modifier le routage, exécutez la requête suivante pour confirmer que chaque partition écrit des fichiers :
+
+```sql
+SELECT sum(otelcol_icebergexporter_files_written) FROM Metric
+WHERE service.name = 'pipeline-control-gateway'
+FACET clusterName, exporter
+SINCE 30 minutes ago
+```
+
+Une partition qui est absente des résultats, ou qui affiche 0, ne reçoit pas de log.
+</Collapser>
+</CollapserGroup>
+
+## Répondez à une alerte de file d’attente Flink [#respond-to-flink-alert]
+
+Chaque flotte possède deux files d’attente, créées par le module de traitement des données. Lorsque le gateway écrit un fichier dans S3, un message concernant ce fichier est envoyé dans la file d’attente principale de la flotte `newrelic-fed-logs-fleet-<NAME>-flink-sqs-queue`, et <DNT>Flink</DNT> le lit à partir de là. Si <DNT>Flink</DNT> arrête de lire, les messages attendent dans la file d’attente. Vos nouveaux log sont dans S3, mais vous ne pouvez pas encore exécuter de requête sur ces derniers. Si <DNT>Flink</DNT> ne valide pas un fichier après trois réceptions de son message, à 300 secondes d’intervalle, AWS déplace le message vers la file d’attente de lettres mortes `newrelic-fed-logs-fleet-<NAME>-flink-sqs-dlq`.
+
+Les deux alertes de file d&apos;attente <DNT>Flink</DNT> sont dans la politique `federated-logs-critical`. Le tableau suivant montre quand chaque alerte se déclenche et ce que son incident indique.
+
+<table>
+<thead>
+<tr>
+<th>
+Alerte
+</th>
+
+<th>
+Se déclenche quand
+</th>
+
+<th>
+L&apos;incident indique
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Messages en retard
+</td>
+
+<td>
+<DNT>Flink</DNT> est en retard, ou un fichier est bloqué. Le message le plus ancien dans la file d’attente <DNT>Flink</DNT> d’une flotte a plus de 5 minutes, pendant 5 minutes.
+</td>
+
+<td>
+File d’attente de la flotte
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>Flink</DNT> file d’attente de lettres mortes
+</td>
+
+<td>
+La file d’attente de lettres mortes <DNT>Flink</DNT> d’une flotte contient au moins un message.
+</td>
+
+<td>
+File d’attente de lettres mortes de la flotte
+</td>
+</tr>
+</tbody>
+</table>
+
+Lorsqu’une alerte se déclenche, ouvrez l’incident pour trouver quelle flotte rencontre le problème. Développez ensuite l’alerte qui s’est déclenchée pour trouver la cause.
+
+<CollapserGroup>
+<Collapser id="late-messages" title="Messages en retard">
+Pour trouver la cause, vérifiez les éléments suivants dans l&apos;ordre :
+
+1. La file d’attente des lettres mortes et les logs <DNT>Flink</DNT> pour les erreurs de commit.
+2. L’état de l’application <DNT>Flink</DNT> et les redémarrages.
+3. Si des messages s’accumulent dans la file d’attente (backlog) parce que <DNT>Flink</DNT> est lent.
+</Collapser>
+
+<Collapser id="flink-dead-letter-queue" title="File d’attente des lettres mortes Flink">
+Pour trouver la cause, vérifiez les logs d’application <DNT>Flink</DNT> pour l’erreur de commit. Agissez ensuite selon le type d’erreur :
+
+* Pour une erreur d&apos;autorisation, ou de limitation dans votre compte AWS, corrigez-la, puis replacez les messages dans la file d&apos;attente principale.
+* Pour toute autre erreur, [contactez le support New Relic](/docs/logs/federated-logs/troubleshooting#support-information) et incluez l’erreur et un message de la file d’attente de lettres mortes. Laissez les messages dans la file d’attente des lettres mortes jusqu’à ce que la cause soit résolue.
+
+Si vous replacez les messages avant que la cause ne soit résolue, ils retournent dans la file d’attente de lettres mortes après environ 15 minutes.
+
+L’incident reste ouvert jusqu’à ce que vous replaciez les messages dans la file d’attente principale, ou que vous les supprimiez. Si vous supprimez un message, ou s’il expire après la période de rétention de 14 jours, son fichier de log reste dans S3, mais ne devient jamais interrogeable.
+</Collapser>
+</CollapserGroup>
+
+## Répondez à une alerte de tâche Glue [#respond-to-glue-alert]
+
+Les trois alertes de l&apos;optimiseur Glue se trouvent dans la politique `federated-logs-critical`. Le tableau suivant montre quand chaque alerte se déclenche, et ce que son incident affiche.
+
+<table>
+<thead>
+<tr>
+<th>
+Alerte
+</th>
+
+<th>
+Se déclenche quand
+</th>
+
+<th>
+L&apos;incident indique
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Échec de compactage Glue
+</td>
+
+<td>
+Une tâche de compactage échoue pour la table d’une configuration.
+</td>
+
+<td>
+Base de données Glue (configuration)
+</td>
+</tr>
+
+<tr>
+<td>
+Échec de la rétention des snapshots Glue
+</td>
+
+<td>
+Une tâche de rétention d&apos;instantané échoue pour la table d&apos;un environnement.
+</td>
+
+<td>
+Base de données Glue (configuration)
+</td>
+</tr>
+
+<tr>
+<td>
+Échec de la suppression des fichiers orphelins Glue
+</td>
+
+<td>
+Une tâche de suppression des fichiers orphelins échoue pour la table d’un environnement.
+</td>
+
+<td>
+Base de données Glue (configuration)
+</td>
+</tr>
+</tbody>
+</table>
+
+Lorsqu’une alerte se déclenche, procédez comme suit pour trouver la cause. La console Glue affiche uniquement des erreurs génériques telles que `Unsupported operation invoked` ou `Internal Error`.
+
+1. Pour lister les exécutions de la tâche et trouver la première qui a échoué, exécutez la commande suivante. Mettez d&apos;abord à jour les valeurs des espaces réservés :
+
+   ```bash
+   aws glue list-table-optimizer-runs --catalog-id <ACCOUNT_ID> --database-name <DATABASE_NAME> --table-name <TABLE_NAME> --type <JOB_TYPE>
+   ```
+
+   Remplacez les espaces réservés comme suit :
+
+   <table>
+   <thead>
+   <tr>
+   <th>
+   Espace réservé
+   </th>
+
+   <th>
+   Description
+   </th>
+   </tr>
+   </thead>
+
+   <tbody>
+   <tr>
+   <td>
+   `<ACCOUNT_ID>`
+   </td>
+
+   <td>
+   L’ID du compte AWS qui contient la base de données Glue de la configuration.
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `<DATABASE_NAME>`
+   </td>
+
+   <td>
+   La base de données Glue de l&apos;environnement où la tâche a échoué.
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `<TABLE_NAME>`
+   </td>
+
+   <td>
+   La table de cette base de données sur laquelle la tâche s&apos;exécute.
+   </td>
+   </tr>
+
+   <tr>
+   <td>
+   `<JOB_TYPE>`
+   </td>
+
+   <td>
+   La tâche qui a échoué. Utilisez `compaction`, `retention`, ou `orphan_file_deletion`.
+   </td>
+   </tr>
+   </tbody>
+   </table>
+
+2. Pour lire l&apos;erreur complète, ouvrez CloudWatch log et utilisez le groupe de logs pour la tâche qui a échoué :
+
+   * Compactage : `/aws-glue/iceberg-compaction/logs`
+   * Suppression des fichiers orphelins : `/aws-glue/iceberg-orphan-file-deletion/logs`
+
+3. Si l&apos;erreur est une incompatibilité de type de colonne, telle que `Unsupported type: long`, [contactez l&apos;assistance New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket).
+
+## Voir les alertes et être notifié [#view-alerts]
+
+Pour consulter les alertes, accédez à <DNT>**Alerts &gt; Issues &amp; activity**</DNT>. Chaque incident affiche le cluster, la partition, la file d&apos;attente de flotte, ou la base de données Glue où se trouve le problème.
+
+Les règles d’alerte n’envoient pas de notifications par elles-mêmes. Pour être notifié sur Slack, PagerDuty, par e-mail ou sur une autre destination, [créez un workflow](/docs/alerts/get-notified/alert-event-workflows/) pour chaque règle :
+
+* Un workflow qui filtre sur le nom de la politique `federated-logs-critical`, envoyé à votre destination de notification.
+* Un workflow qui filtre sur le nom de la politique `federated-logs-warning`, envoyé sur Slack ou par e-mail.

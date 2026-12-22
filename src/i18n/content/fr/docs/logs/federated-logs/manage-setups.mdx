@@ -1,0 +1,110 @@
+---
+title: Gérer les configurations de log fédérés
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'View the status and health of your Federated Logs setups, pause or resume routing, and decommission a setup you no longer need.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Pour afficher chaque installation de votre compte, vérifier son statut et sa santé, et la mettre en pause, la reprendre, ou la mettre hors service, accédez à <DNT>**Logs &gt; Federated Logs**</DNT>. Tout utilisateur ayant accès à ce compte peut consulter et modifier toutes les configurations, y compris les brouillons.
+
+La plupart des statuts de configuration sont explicites. Voici ce que signifient les deux suivants :
+
+* <DNT>**Decommissioning**</DNT>: vous avez commencé à mettre cette installation hors service. Ceci est irréversible. Le routage continue comme avant, mais vous ne pouvez plus effectuer de requêtes sur les données de l’installation, ni modifier l’installation. Il devient <DNT>**Decommissioned**</DNT> après avoir déployé la configuration mise à jour sur le gateway de Contrôle de pipeline.
+* <DNT>**Decommissioned**</DNT>: la configuration de routage de l’installation a été entièrement supprimée. Ceci est définitif.
+
+<Callout variant="tip">
+Les installations mises hors service sont exclues de la liste <DNT>**Logs &gt; Federated Logs**</DNT> par défaut. Pour les afficher, utilisez la bascule <DNT>**Show decommissioned setups**</DNT>.
+</Callout>
+
+Pour vérifier la santé d’une installation, ou la santé du job Flink, consultez [Monitorer la santé de l’installation](/docs/logs/federated-logs/monitor-setup-health).
+
+## Mettre en pause ou reprendre une configuration [#pause-resume]
+
+La mise en pause empêche le gateway de router les nouveaux logs vers la destination de stockage de cette installation. Les logs précédemment stockés restent interrogeables. La reprise restaure le routage sans recréer l’installation.
+
+<Callout variant="important">
+Pour éviter que les logs d’une configuration ne quittent votre compte lorsque vous la mettez en pause ou la retirez du service, créez d’abord une règle d’abandon avec sa condition de routage. Sans règle de rejet, le gateway vérifie ces logs par rapport à vos autres installations. Les logs qui ne correspondent à aucun d&apos;entre eux sont envoyés à New Relic comme n&apos;importe quel autre log.
+</Callout>
+
+## Mettre une installation hors service [#decommission]
+
+<Callout variant="important">
+Ne commencez la mise hors service qu’une fois que vous êtes sûr. Même si vous annulez le flux guidé qui suit, la configuration passe immédiatement au statut Mise hors service : vous ne pouvez plus exécuter de requête sur ses données, ni la modifier, et le changement d’état est définitif.
+</Callout>
+
+Contrairement à la mise en pause, que vous pouvez reprendre, la mise hors service est permanente. Dans le menu d’actions de l’installation, cliquez sur <DNT>**Decommission**</DNT>, puis sur <DNT>**Start decommissioning**</DNT>. Le flux guidé qui suit comporte trois étapes :
+
+1. <DNT>**Remove routing conditions**</DNT>: prépare la configuration pour supprimer cette installation de votre flotte de gateways Contrôle de pipeline.
+
+2. <DNT>**Deploy configuration**</DNT>: déploie cette configuration sur votre parc de gateways Contrôle de pipeline et arrête de router les logs vers cette installation. La configuration devient <DNT>**Decommissioned**</DNT>. Vos données de log restent dans S3, mais vous ne pouvez plus exécuter de requête dessus dans New Relic. Pour garder vos ressources AWS provisionnées, arrêtez-vous après cette étape.
+
+3. <DNT>**Decommission resources**</DNT>: si vous souhaitez supprimer les ressources AWS, téléchargez le script Terraform généré et exécutez-le sur la machine ou le pipeline CI/CD où Terraform est installé. Cela supprime les rôles et les politiques IAM, les connexions AWS de New Relic, la règle EventBridge, et les optimiseurs et tâches Glue de cette configuration. Il conserve votre bucket S3, votre base de données Glue et vos tables Iceberg, de sorte que vos données restent lisibles depuis vos propres outils AWS.
+
+   <Callout variant="important">
+   Assurez-vous que la configuration de démantèlement est déployée sur chaque gateway du parc avant d&apos;exécuter le script Terraform pour supprimer les ressources AWS.
+   </Callout>
+
+   ```bash
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+
+## Activer le tag de snapshot [#snapshot-tagging]
+
+Chaque partition de logs fédérés stocke ses données sous forme de fichiers de données de log dans S3. Une table Apache Iceberg dans le catalogue de données AWS Glue suit ces fichiers. Le catalogue est un référentiel de métadonnées qui mappe vos partitions à leurs fichiers S3. Le tag de snapshot crée un point de récupération périodique pour ce catalogue. Une modification Terraform ayant échoué ou une mauvaise exécution de maintenance peut corrompre le catalogue. Si cela se produit, vous pouvez revenir à un état correct connu.
+
+**Ce que signifie une restauration.** La restauration à un point de récupération réinitialise le catalogue à son état à ce moment-là. Les logs arrivés après le point de récupération deviennent inaccessibles. Le nettoyage des fichiers orphelins les supprime définitivement après environ trois jours. Copiez toutes les données que vous souhaitez conserver avant de restaurer. Pour effectuer une restauration à un point de récupération, [contactez le support New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket).
+
+Le tag de snapshot est désactivé par défaut et est facultatif.
+
+### Activer et configurer le tag de snapshot [#enable-snapshot-tagging]
+
+Dans votre fichier `federated-logs.tf`, définissez `snapshot_tagging_enabled = true`:
+
+```hcl
+snapshot_tagging_enabled = true   # applies to every table in the setup
+```
+
+Puis appliquez :
+
+```bash
+terraform plan
+terraform apply
+```
+
+Un point de récupération est créé tous les jours à 01:00 UTC. La planification n’est pas configurable.
+
+**`retain_days`** contrôle combien de temps chaque point de récupération est conservé avant son expiration. Pour l’appliquer à toutes les partitions, définissez-le dans `default_table_setting`. Pour le remplacer pour une partition, définissez-le sur cette partition :
+
+```hcl
+default_table_setting = {
+  optimizer_configuration = {
+    snapshot_tagging = { retain_days = 7 }   # optional; default 7, minimum 1
+  }
+}
+```
+
+Une fenêtre plus longue vous donne plus d’options si vous ne remarquez pas la corruption immédiatement. Par exemple, si votre configuration a été silencieusement en panne pendant trois jours, vous avez besoin d&apos;un point de récupération datant d&apos;au moins quatre jours. Une fenêtre plus longue augmente également légèrement les coûts de stockage S3.
+
+L&apos;activation du tag de snapshot crée une tâche AWS Glue et un déclencheur de planification quotidienne dans votre compte. Les frais standard d’AWS Glue s’appliquent. La tâche met à jour uniquement les métadonnées du catalogue, et non les données de log.
+
+<Callout variant="important">
+Actuellement, aucune alerte ne se déclenche si une tâche de tag échoue. Une exécution ayant échoué reste silencieuse jusqu&apos;à ce que vous ayez besoin d&apos;une récupération. D&apos;ici là, le point de récupération attendu peut ne plus exister. Monitorez l&apos;historique d&apos;exécution de la tâche dans CloudWatch sous `/aws-glue/python-jobs/output` et `/aws-glue/python-jobs/error`. Filtrez par le nom de la tâche de tag.
+</Callout>
+
+### Stockage et conformité [#snapshot-storage]
+
+Un point de récupération contient des références aux fichiers S3 qui constituaient le catalogue à ce moment-là. Tant que le point de récupération est actif, ces fichiers ne peuvent pas être supprimés de S3. Les fichiers en dehors de la fenêtre de requête `retention_in_days` de votre table peuvent donc rester dans votre bucket S3 jusqu’à `retain_days` jours supplémentaires. Ils ne sont pas interrogeables, mais ils sont toujours présents.
+
+Pour la plupart des installations, il s’agit d’une considération de coût mineure. Si votre organisation a des exigences strictes en matière de suppression des données, prévoyez-le. La suppression physique d’un fichier peut être retardée d’un délai allant jusqu’à `retain_days` par rapport à l’expiration de la rétention.
+
+## Supprimer un brouillon de configuration [#delete-draft]
+
+Vous ne pouvez supprimer qu’un brouillon de configuration qui n’a pas encore provisionné de ressources AWS, ou déployé une configuration de gateway. Si votre brouillon possède déjà une configuration de gateway, ou des ressources provisionnées, vous ne pouvez que le mettre en pause, ou le mettre hors service, comme une installation active.
