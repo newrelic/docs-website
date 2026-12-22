@@ -1,0 +1,110 @@
+---
+title: Gerenciar configurações do Federated Logs
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'View the status and health of your Federated Logs setups, pause or resume routing, and decommission a setup you no longer need.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+Para visualizar cada configuração na sua conta, verificar seu status e integridade, e pausar, retomar ou descomissioná-la, acesse <DNT>**Logs &gt; Federated Logs**</DNT>. Qualquer usuário com acesso a esta conta pode visualizar e editar todas as configurações, incluindo rascunhos.
+
+A maioria dos status de configuração é autoexplicativa. Veja o que os dois seguintes significam:
+
+* <DNT>**Decommissioning**</DNT>: você iniciou o descomissionamento desta configuração. Isso é irreversível. O roteamento continua como antes, mas você não pode mais consultar os dados da configuração ou modificar a configuração. Ele se torna <DNT>**Decommissioned**</DNT> após você implantar a configuração atualizada no gateway do Controle de Pipeline.
+* <DNT>**Decommissioned**</DNT>: a configuração de roteamento da configuração foi totalmente removida. Isso é permanente.
+
+<Callout variant="tip">
+As configurações descomissionadas são filtradas da lista <DNT>**Logs &gt; Federated Logs**</DNT> por padrão. Para visualizá-las, use a alternância <DNT>**Show decommissioned setups**</DNT>.
+</Callout>
+
+Para verificar a integridade de uma configuração ou a integridade do trabalho do Flink, consulte [Monitorar a integridade da configuração](/docs/logs/federated-logs/monitor-setup-health).
+
+## Pausar ou retomar uma configuração [#pause-resume]
+
+Pausar impede que o gateway roteie novos logs para o destino de armazenamento desta configuração. Os logs armazenados anteriormente permanecem consultáveis. A retomada restaura o roteamento sem recriar a configuração.
+
+<Callout variant="important">
+Para evitar que os logs de uma configuração saiam da sua conta quando você a pausa ou desativa, primeiro crie uma regra de descarte com sua condição de roteamento. Sem uma regra de descarte, o gateway verifica esses logs em relação às suas outras configurações. Os logs que não correspondem a nenhum deles são enviados ao New Relic como qualquer outro log.
+</Callout>
+
+## Descomissionar uma configuração [#decommission]
+
+<Callout variant="important">
+Inicie o descomissionamento apenas quando você tiver certeza. Mesmo se você cancelar o fluxo guiado a seguir, a configuração passará imediatamente para o status de Descomissionamento — você não poderá mais consultar seus dados ou modificá-la, e a mudança de status é permanente.
+</Callout>
+
+Ao contrário da pausa, que você pode retomar, a desativação é permanente. No menu de ações da configuração, clique em <DNT>**Decommission**</DNT> e, em seguida, em <DNT>**Start decommissioning**</DNT>. O fluxo guiado a seguir tem três etapas:
+
+1. <DNT>**Remove routing conditions**</DNT>: Prepara a configuração para remover esta configuração da sua frota de gateways do Controle de Pipeline.
+
+2. <DNT>**Deploy configuration**</DNT>: Implanta essa configuração na sua frota de gateways do Controle de Pipeline e interrompe o roteamento de logs para esta configuração. A configuração passa a ser <DNT>**Decommissioned**</DNT>. Seus dados de log permanecem no S3, mas você não poderá mais consultá-los no New Relic. Para manter seus recursos da AWS provisionados, pare após esta etapa.
+
+3. <DNT>**Decommission resources**</DNT>: se você deseja remover os recursos da AWS, baixe o script do Terraform gerado e execute-o na máquina ou no pipeline de CI/CD onde o Terraform está instalado. Isso remove as funções e políticas do IAM, as conexões da AWS do New Relic, a regra do EventBridge e os otimizadores e jobs do Glue desta configuração. Isso mantém seu bucket do S3, banco de dados do Glue e tabelas do Iceberg, para que seus dados continuem legíveis em suas próprias ferramentas da AWS.
+
+   <Callout variant="important">
+   Certifique-se de que a configuração de desativação seja implantada em todos os gateways da frota antes de executar o script do Terraform para remover os recursos da AWS.
+   </Callout>
+
+   ```bash
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+
+## Habilitar tag de snapshot [#snapshot-tagging]
+
+Cada partição do Federated Logs armazena seus dados como arquivos de dados de log no S3. Uma tabela do Apache Iceberg no AWS Glue Data Catalog rastreia esses arquivos. O catálogo é um repositório de metadados que mapeia suas partições para seus arquivos do S3. A tag de snapshot cria um ponto de recuperação periódico para este catálogo. Uma alteração malsucedida do Terraform ou uma execução inadequada de manutenção pode corromper o catálogo. Se isso acontecer, você pode fazer um rollback para um estado funcional conhecido.
+
+**O que significa um rollback.** Restaurar para um ponto de recuperação redefine o catálogo para o seu estado naquele momento. Os logs que chegaram após o ponto de recuperação tornam-se inacessíveis. A limpeza de arquivos órfãos os exclui permanentemente após cerca de três dias. Copie quaisquer dados que você deseja manter antes de restaurar. Para restaurar para um ponto de recuperação, [entre em contato com o suporte da New Relic](/docs/new-relic-solutions/solve-common-issues/find-help-get-support/#file-ticket).
+
+A tag de snapshot está desativada por padrão e é opcional.
+
+### Habilitar e configurar a tag de snapshot [#enable-snapshot-tagging]
+
+No seu arquivo `federated-logs.tf`, defina `snapshot_tagging_enabled = true`:
+
+```hcl
+snapshot_tagging_enabled = true   # applies to every table in the setup
+```
+
+Em seguida, aplique:
+
+```bash
+terraform plan
+terraform apply
+```
+
+Um ponto de recuperação é criado às 01:00 UTC diariamente. O agendamento não é configurável.
+
+**`retain_days`** controla por quanto tempo cada ponto de recuperação é mantido antes de expirar. Para aplicá-lo a todas as partições, defina-o em `default_table_setting`. Para sobrescrevê-lo em uma partição, defina-o nessa partição:
+
+```hcl
+default_table_setting = {
+  optimizer_configuration = {
+    snapshot_tagging = { retain_days = 7 }   # optional; default 7, minimum 1
+  }
+}
+```
+
+Uma janela mais longa oferece mais opções se você não notar a corrupção imediatamente. Por exemplo, se a sua configuração ficou silenciosamente comprometida por três dias, você precisa de um ponto de recuperação de pelo menos quatro dias atrás. Uma janela mais longa também aumenta ligeiramente os custos de armazenamento do S3.
+
+Habilitar a tag de snapshot cria um job do AWS Glue e um gatilho de agendamento diário na sua conta. As cobranças padrão do AWS Glue se aplicam. O trabalho atualiza apenas os metadados do catálogo e não os dados de log.
+
+<Callout variant="important">
+Atualmente, nenhum alerta é acionado se um trabalho de tag falhar. Uma execução com falha permanece silenciosa até que você precise de uma recuperação. Até lá, o ponto de recuperação esperado pode não existir. Monitore o histórico de execução do trabalho no CloudWatch em `/aws-glue/python-jobs/output` e `/aws-glue/python-jobs/error`. Filtre pelo nome do job de tag.
+</Callout>
+
+### Armazenamento e conformidade [#snapshot-storage]
+
+Um ponto de recuperação contém referências aos arquivos do S3 que compunham o catálogo naquele momento. Enquanto o ponto de recuperação estiver ativo, esses arquivos não podem ser excluídos do S3. Portanto, os arquivos fora da janela de consulta `retention_in_days` da sua tabela podem permanecer no seu bucket do S3 por até mais `retain_days` dias. Eles não podem ser consultados, mas ainda estão presentes.
+
+Para a maioria das configurações, esta é uma consideração de custo menor. Se a sua organização tiver requisitos rigorosos de exclusão de dados, planeje-se para isso. A exclusão física de um arquivo pode ter um atraso de até `retain_days` em relação à expiração da retenção.
+
+## Excluir uma configuração de rascunho [#delete-draft]
+
+Você só pode excluir um rascunho de configuração que ainda não provisionou recursos da AWS nem implantou uma configuração de gateway. Se o seu rascunho já tiver uma configuração de gateway ou recursos provisionados, você só poderá pausá-lo ou descomissioná-lo, assim como uma configuração ativa.

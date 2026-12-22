@@ -1,0 +1,224 @@
+---
+title: Federatedログアーキテクチャー
+tags:
+  - Logs
+  - Log management
+  - Data residency
+  - Federated logs
+  - Pipeline Control gateway
+metaDescription: 'Understand the AWS resources, architectural layers, and data flow behind Federated Logs.'
+freshnessValidatedDate: '2026-12-16T00:00:00.000Z'
+translationType: machine
+---
+
+<DNT>Federated Logs</DNT> ご自身のアカウント内にプロビジョニングされたAWSリソースにログデータを保存します。同じリージョンにあるNew Relicが管理するクエリエンジンが、クエリに応答するためにバケットからデータを読み取り、そこに一時的にキャッシュします。このページでは、<DNT>Federated Logs</DNT>がプロビジョニングするリソース、それらが属するレイヤー、およびログが環境からクエリ結果へとどのように移動するかについて説明します。
+
+<img title="Federated Logs architecture diagram" alt="Architecture diagram showing log flow from your environment through Pipeline Control gateway to S3, and query flow from the New Relic query engine" src="/images/federated-logs-architecture-diagram.webp" />
+
+<figcaption>
+ログデータは、環境からPipeline Controlゲートウェイを通ってAWSリソースに流れます。New Relicのクエリエンジンは、クエリに応答するためにそれをインプレースで読み取ります。
+</figcaption>
+
+## Federatedログがプロビジョニングするリソース [#resources]
+
+[<DNT>Federated Logs</DNT>をセットアップする](/docs/logs/federated-logs/set-up-and-configure-federated-logs)と、ガイド付きフローによって環境に合わせてカスタマイズされた2つの<DNT>Terraform</DNT>ファイルが生成されます。これらを実行すると、AWSアカウントにリソースがプロビジョニングされます。2つのファイルは、スコープとプロビジョニングする内容が異なります。
+
+* `data-processing.tf` ゲートウェイが実行されているアカウントで、ゲートウェイフリートごとに1回実行されます。これは、<DNT>SQS</DNT>キューとデッドレターキュー、<DNT>Flink</DNT>アプリケーション、およびゲートウェイの<DNT>IAM</DNT>ロールをプロビジョニングします。
+* `federated-logs.tf` データが保存されているアカウントで、セットアップごとに1回実行されます。これは、<DNT>S3</DNT>バケット、<DNT>Glue</DNT>データベースとテーブル、<DNT>EventBridge</DNT>ルール、およびデータの読み書きを行うロールをプロビジョニングします。
+
+2つのファイルは、同じAWSアカウントまたは異なるアカウントで実行できます。異なるアカウントで実行する場合は、必要な設定について[リソースのプロビジョニング](/docs/logs/federated-logs/set-up-and-configure-federated-logs#provision-resources)を参照してください。
+
+以下の表に各リソースを示します：
+
+<table>
+<thead>
+<tr>
+<th>
+リソース
+</th>
+
+<th>
+目的
+</th>
+
+<th>
+許可
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> データバケット**
+</td>
+
+<td>
+ログデータをParquetファイルとして保存するとともに、Icebergテーブルのメタデータを保存します。これはFederatedログのプライマリストレージであり、日次の保持ジョブが期限切れのログを削除する場所です。
+</td>
+
+<td>
+<DNT>Gateway</DNT>：データファイルの書き込み<br /><DNT>Flink</DNT>：テーブルメタデータの書き込み<br /><DNT>Glue</DNT>オプティマイザ：ファイルの書き換えと削除<br /><DNT>Query engine</DNT>：読み取り
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon S3</DNT> アーティファクトバケット**
+</td>
+
+<td>
+ゲートウェイポッド間で列タイプを一貫させるためにゲートウェイが使用するレコードと、<DNT>Glue</DNT>メンテナンスジョブ用のスクリプトを保持します。`newrelic-fed-logs-<setup>-artifacts`という名前です。
+</td>
+
+<td>
+<DNT>Gateway</DNT>：読み取り/書き込み<br /><DNT>Glue</DNT>：読み取り
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon EventBridge</DNT> ルール**
+</td>
+
+<td>
+<DNT>S3</DNT>バケットから<DNT>SQS</DNT>キューに新しいデータファイルイベントを転送します。
+</td>
+
+<td>
+<DNT>S3</DNT>：イベントを送信<br /><DNT>SQS</DNT>：受信
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon SQS</DNT> キュー**
+</td>
+
+<td>
+新しいログファイルが<DNT>S3</DNT>に書き込まれたときに通知を受け取るため、システムはバケットを継続的にスキャンすることなく、メタデータを迅速に更新できます。再試行を繰り返しても<DNT>Flink</DNT>が処理できなかった通知のデッドレターキューが含まれます。
+</td>
+
+<td>
+<DNT>EventBridge</DNT>：送信<br /><DNT>Flink</DNT>：受信/削除
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>AWS Glue Data Catalog</DNT>**
+</td>
+
+<td>
+<DNT>Apache Iceberg</DNT>テーブルの定義を保存します。作成する各Federatedログパーティションは、カタログ内の1つのIcebergテーブルに対応します。
+</td>
+
+<td>
+<DNT>Flink</DNT>：読み取り/書き込み<br /><DNT>Query engine</DNT>：読み取り
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Amazon Managed Service for Apache Flink</DNT>**
+</td>
+
+<td>
+<DNT>SQS</DNT>からのファイル通知を処理し、Icebergテーブルのメタデータを更新するストリーミングジョブを実行して、新しいログデータをクエリ可能にします。
+</td>
+
+<td>
+<DNT>SQS</DNT>：受信/削除<br /><DNT>Glue</DNT>：読み取り/書き込み<br /><DNT>S3</DNT>：データファイルの読み取り、テーブルメタデータの書き込み
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>IAM</DNT> ロールとポリシー**
+</td>
+
+<td>
+クエリを実行するために、New Relicの<DNT>Query engine</DNT>に<DNT>S3</DNT>バケットと<DNT>Glue Data Catalog</DNT>への読み取りアクセス権を付与します。
+</td>
+
+<td>
+<DNT>Terraform</DNT>のセットアップ中に設定されます
+</td>
+</tr>
+</tbody>
+</table>
+
+<Callout variant="tip">
+これらのリソースはAWSアカウントで実行されるため、標準のAWS料金が適用されます。主な継続的コストは、<DNT>S3</DNT>ストレージ、常時稼働の<DNT>Amazon Managed Service for Apache Flink</DNT>アプリケーション、および<DNT>AWS Glue</DNT>メンテナンスジョブです。Glueジョブには、コンパクション、スナップショットの保持、孤立ファイルの削除、および期限切れのログを削除する日次ジョブが含まれます。予想されるログ量に基づいてコストを見積もるには、[AWSの料金に関するドキュメント](https://aws.amazon.com/pricing/)をご覧ください。
+</Callout>
+
+## Layers\[レイヤー] [#layers]
+
+<DNT>Federated Logs</DNT> 3つのレイヤーで構成されています：
+
+<table>
+<thead>
+<tr>
+<th style={{ width: "200px" }}>
+Layer \[レイヤー]
+</th>
+
+<th>
+含まれているもの
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+**データプレーン**（お客様の環境）
+</td>
+
+<td>
+ログを生成するアプリケーション、ログフォワーダーまたはAPMエージェント、オプションの先行書き込みログ（WAL）を備えた<DNT>Pipeline Control gateway</DNT>、および<DNT>S3</DNT>、<DNT>SQS</DNT>、<DNT>Glue</DNT>、<DNT>Flink</DNT>などの<DNT>Federated Logs</DNT>がプロビジョニングするAWSリソース。
+</td>
+</tr>
+
+<tr>
+<td>
+**コントロールプレーン**（New Relicプラットフォーム）
+</td>
+
+<td>
+<DNT>Federated Logs</DNT>のセットアップとパーティションのガイド付きフロー、ゲートウェイのフリート管理、およびログをクエリするためのNew Relic UIです。
+</td>
+</tr>
+
+<tr>
+<td>
+**<DNT>Query engine</DNT>**（New Relic管理）
+</td>
+
+<td>
+データと同じAWSリージョンにデプロイされるため、読み取ってキャッシュするデータはそのリージョン内に留まります。クエリはどのNew Relicリージョンからでも送信される可能性がありますが、このエンジンはNew Relic UIまたはAPIからのすべてのクエリに応答します。GlueカタログとS3バケットを直接読み取り、クエリを実行したブラウザまたはクライアントに暗号化された結果を返します。
+
+**キャッシュ**：エンジンは、クエリに応答するためにメタデータとダウンロードしたParquetファイルをキャッシュします。両方のキャッシュはデータと同じリージョンにあります。エンジンは、24時間後にダウンロードしたParquetファイルを削除します。
+</td>
+</tr>
+</tbody>
+</table>
+
+## データフロー [#data-flow]
+
+1. **ログ収集**：ログソースは、環境内で実行されている<DNT>Pipeline Control gateway</DNT>にログを転送します。
+2. **ログ処理**：ゲートウェイは受信したログを処理します。これには、JSONの解析、タイムスタンプの正規化、属性のエンリッチメントが含まれます。その後、処理されたログを<DNT>Apache Parquet</DNT>形式に変換し、AWS S3バケットに書き込みます。デフォルトでは、ゲートウェイはレコードを書き込む前にメモリに保持するため、プロセスがクラッシュするとレコードが失われる可能性があります。これを防ぐには、[WAL](/docs/logs/federated-logs/write-ahead-log)を有効にしてください。その後、ゲートウェイは受信したレコードを最初に各ポッドのローカルディスクに書き込みます。クラッシュ後、ディスクからそれらのレコードを復元し、S3に送信します。
+3. **メタデータの更新**：新しいファイルがS3に到着すると、EventBridgeルールがSQSキューに通知を転送します。Amazon Managed Service for Apache Flinkジョブがその通知を処理します。このジョブはAWS Glue内のApache Icebergテーブルのメタデータを更新し、データをクエリ可能にします。これは通常、ゲートウェイがファイルを書き込んでから数秒以内に発生します。Flinkジョブはコミットが成功した後にのみキューから各通知を削除するため、失敗したコミットは再試行されます。失敗が続く通知はデッドレターキューに移動します。ゲートウェイは、到着した各ログをその都度書き込むわけではありません。最初にレコードをグループ化するため、ログはグループが書き込まれた後にのみクエリ可能になります。グループをより頻繁に書き込むと、ログがより早くクエリ可能になりますが、S3の書き込みコストが増加します。ログがクエリ可能になるまでの時間とS3の書き込みコストのバランスを取るには、バッチ処理の設定を調整してください。「[パフォーマンスのチューニング](/docs/logs/federated-logs/tune-performance#latency)」をご覧ください。
+4. **クエリの実行**：New RelicからFederatedログをクエリすると、S3バケットと同じリージョンにあるクエリエンジンがデータを読み取り、クエリを実行したブラウザまたはクライアントに暗号化された結果を返します。
+
+## 関連記事 [#related-articles]
+
+<DocTiles>
+<DocTile title="Federatedログのセットアップと設定" path="/docs/logs/federated-logs/set-up-and-configure-federated-logs">
+Federatedログ・パイプラインをセットアップし、AWSリソースをプロビジョニングして、データが流れていることを確認します。
+</DocTile>
+
+<DocTile title="Federatedログパーティションの作成と管理" path="/docs/logs/federated-logs/manage-partitions">
+パーティションを作成、表示、編集、一時停止し、ルーティング順序によってログの保存先がどのように決定されるかを理解します。
+</DocTile>
+</DocTiles>
