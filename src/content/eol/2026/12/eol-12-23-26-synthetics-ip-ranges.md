@@ -13,7 +13,7 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
 
 ## What action is required?
 
-<table style="border-collapse: collapse; width: 100%;">
+<table style="border-collapse: collapse; width: 100%; margin-bottom: 40px;">
   <thead>
     <tr>
       <th style="width: 35%; text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Your Situation</th>
@@ -40,9 +40,9 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
 
 **If you allowlist Synthetics traffic:** Please find below the IP range updates required for customers allowlist configuration:
 
-**IP Ranges to Add by March 22, 2027:**
+### IP Ranges to Add by March 22, 2027
 
-<table style="border-collapse: collapse; width: 100%;">
+<table style="border-collapse: collapse; width: 100%; margin-bottom: 40px;">
   <thead>
     <tr>
       <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Name</th>
@@ -54,7 +54,7 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-1</td>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Washington, DC, USA</td>
-      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.136.0/24 <br> 152.38.137.0/24 <br> 152.38.138.0/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.136.0/24, <br> 152.38.137.0/24, <br> 152.38.138.0/26</td>
     </tr>
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-2</td>
@@ -79,7 +79,7 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">ap-northeast-1</td>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Tokyo, JP</td>
-      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">64.251.204.128/25 <br> 64.251.194.96/27</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">64.251.204.128/25, <br> 64.251.194.96/27</td>
     </tr>
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">eu-central-1</td>
@@ -99,14 +99,14 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">ap-east-1</td>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Hong Kong, HK</td>
-      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">3.45.3.128/27 <br> 3.45.3.64/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">3.45.3.128/27, <br> 3.45.3.64/26</td>
     </tr>
   </tbody>
 </table>
 
-**IP Ranges to Remove after March 22, 2027 by June 22, 2027:**
+### IP Ranges to Remove after March 22, 2027 by June 22, 2027
 
-<table style="border-collapse: collapse; width: 100%;">
+<table style="border-collapse: collapse; width: 100%; margin-bottom: 40px;">
   <thead>
     <tr>
       <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Name</th>
@@ -118,7 +118,7 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
     <tr>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-1</td>
       <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Washington, DC, USA</td>
-      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">44.202.178.0/24 <br> 44.202.180.0/23 <br> 44.210.68.0/24 <br> 44.210.110.0/25</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">44.202.178.0/24, <br> 44.202.180.0/23, <br> 44.210.68.0/24, <br> 44.210.110.0/25</td>
     </tr>
   </tbody>
 </table>
