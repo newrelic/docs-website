@@ -1,8 +1,8 @@
 ---
 title: 'Update to New Relic Synthetics IP ranges'
-summary: 'Synthetics is planning to update the IP ranges to support new features and to predominantly align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027.'
+summary: 'Updating Synthetics IP ranges.'
 publishDate: '2026-12-23'
-eolEffectiveDate: '2027-03-22'
+eolEffectiveDate: '2027-06-22'
 ---
 
 Synthetics is planning to update the IP ranges to support new features and to predominantly align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027. Likewise, old ranges should be safely removed from your allowlists after March 22, 2027 and by June 22, 2027.
