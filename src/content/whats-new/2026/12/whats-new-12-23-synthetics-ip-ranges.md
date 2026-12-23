@@ -1,15 +1,15 @@
 ---
 title: 'Update to New Relic Synthetics IP ranges'
-summary: 'Synthetics is planning to update the IP ranges to support new features and to align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027.'
+summary: 'Synthetics is planning to update the IP ranges to support new features and to predominantly align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027.'
 releaseDate: '2026-12-23'
 learnMoreLink: 'https://docs.newrelic.com/docs/synthetics/synthetic-monitoring/administration/synthetic-public-location-ips/'
 ---
 
-Synthetics is planning to update the IP ranges to support new features and to align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027. Likewise, old ranges should be safely removed from your allowlists after March 22, 2027 and by June 22, 2027.
+Synthetics is planning to update the IP ranges to support new features and to predominantly align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027. Likewise, old ranges should be safely removed from your allowlists after March 22, 2027 and by June 22, 2027.
 
 ## What’s changing?
 
-We will be migrating the IP address range for New Relic Synthetic monitors deployed in public locations to align with standard IP ranges used across other data ingest in New Relic. You can read more about public IP addresses used by Synthetics [here](/docs/synthetics/synthetic-monitoring/administration/synthetic-public-location-ips), which includes optional steps to help you take action on your systems.
+We will be migrating the IP address range for New Relic Synthetic monitors deployed in public locations to predominantly align with standard IP ranges used across other data ingest in New Relic. You can read more about public IP addresses used by Synthetics [here](/docs/synthetics/synthetic-monitoring/administration/synthetic-public-location-ips), which includes optional steps to help you take action on your systems.
 
 ## What action is required?
 
