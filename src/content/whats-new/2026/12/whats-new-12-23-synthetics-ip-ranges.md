@@ -1,5 +1,5 @@
 ---
-title: 'Action Required - Update to New Relic Synthetics IP Ranges by March 22, 2027'
+title: 'Update to New Relic Synthetics IP ranges'
 summary: 'Synthetics is planning to update the IP ranges to support new features and to align with the standard IP ranges used in New Relic. To ensure your firewall rules are current and only permit traffic from active sources, new ranges should be added to your allowlists by March 22, 2027.'
 releaseDate: '2026-12-23'
 learnMoreLink: 'https://docs.newrelic.com/docs/synthetics/synthetic-monitoring/administration/synthetic-public-location-ips/'
