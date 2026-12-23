@@ -862,6 +862,26 @@ test('renders a raw JSX <img> as a real markdown image, not an empty gap', () =>
   expect(markdown).toContain('![An image displaying the dashboard](https://docs.newrelic.com/images/dashboard.webp');
 });
 
+test('renders a raw JSX <video> (replaces animated GIFs) as a markdown image link', () => {
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'mdxBlockElement',
+        name: 'video',
+        attributes: [
+          { type: 'mdxAttribute', name: 'src', value: '/images/demo.mp4' },
+          { type: 'mdxAttribute', name: 'aria-label', value: 'A demo of the workflow' },
+          { type: 'mdxAttribute', name: 'title', value: 'demo' },
+        ],
+        children: [],
+      },
+    ],
+  });
+
+  expect(markdown).toContain('![A demo of the workflow](https://docs.newrelic.com/images/demo.mp4');
+});
+
 test('renders a TechTile with no `to` as plain text, not a broken empty link', () => {
   // `to` is optional on the real component (no `.isRequired`) - 0 real
   // pages currently omit it, but wrapping empty string in a link
@@ -1206,7 +1226,7 @@ test('never leaks raw MDX node types or object references into the output', () =
 // (src/nav/generatedNav.yml) instead of a hand-maintained duplicate of its
 // ~40 categories - the old hardcoded list only covered ~15 of them, so
 // everything else (AI monitoring, Kubernetes, OpenTelemetry, Serverless,
-// CodeStream, Distributed Tracing, New Relic Lens, Workflow Automation,
+// Security RX, Distributed Tracing, New Relic Lens, Workflow Automation,
 // Licenses, Data and APIs, and more) silently fell into "Other" instead of
 // its real category.
 test('categorizes real pages under their actual nav category instead of "Other"', () => {
@@ -1215,7 +1235,7 @@ test('categorizes real pages under their actual nav category instead of "Other"'
     '/docs/kubernetes-pixie/kubernetes-integration/get-started/introduction-kubernetes-integration': 'Kubernetes monitoring',
     '/docs/opentelemetry/get-started/introduction-opentelemetry-new-relic': 'OpenTelemetry',
     '/docs/serverless-function-monitoring/aws-lambda-monitoring/introduction-aws-lambda-monitoring': 'Serverless monitoring',
-    '/docs/codestream/observability/performance-monitoring': 'CodeStream',
+    '/docs/vulnerability-management/getting-started/overview': 'Security RX (Remediation Explorer)',
     '/docs/distributed-tracing/infinite-tracing/introduction-infinite-tracing': 'Distributed tracing',
     '/docs/new-relic-lens/overview': 'New Relic Lens',
     '/docs/workflow-automation/get-workflow-definition': 'Workflow Automation',

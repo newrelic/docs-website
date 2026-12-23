@@ -5,8 +5,15 @@ tags:
   - workflow
   - best practices
   - workflow automation best practices
-metaDescription: 'Build reliable, maintainable workflows that handle errors gracefully and scale with your operations.'
-freshnessValidatedDate: '2026-02-24T00:00:00.000Z'
+  - secrets management
+  - sharable secrets
+  - credential security
+  - error handling
+  - workflow security
+  - AWS IAM
+  - workflow performance
+metaDescription: 'Best practices for New Relic Workflow Automation: secure credentials with secrets management and sharable secrets, handle errors, test workflows, and optimize performance.'
+freshnessValidatedDate: '2026-12-02T00:00:00.000Z'
 translationType: machine
 ---
 
@@ -27,10 +34,10 @@ input を使用して、ワークフローを複製するのではなく、環�
 **例**: リージョンとインスタンスタイプを使用した 1 つの EC2 サイズ変更ワークフロー:
 
 ```yaml
-  inputs:
-    awsRegion: us-east-1
-    instanceType: t3.medium
-    instanceId: i-1234567890abcdef0
+inputs:
+  awsRegion: us-east-1
+  instanceType: t3.medium
+  instanceId: i-1234567890abcdef0
 ```
 
 これは、リージョンまたはインスタンスタイプごとに個別のワークフローを作成することに代わるものです。
@@ -53,25 +60,25 @@ input を使用して、ワークフローを複製するのではなく、環�
 **例**: `ignoreErrors`を使用してステップが失敗した場合でも Slack 通知を送信します。
 
 ```yaml
-  - name: sendNotification
-    type: action
-    action: aws.execute.api
-    version: 1
-    ignoreErrors: true
-    inputs:
-      service: sqs
-      api: send_message
-      parameters:
-        MessageBody: "Rollback notification"
-        QueueUrl: "${{ .workflowInputs.queueUrl }}"
+- name: sendNotification
+  type: action
+  action: aws.execute.api
+  version: 1
+  ignoreErrors: true
+  inputs:
+    service: sqs
+    api: send_message
+    parameters:
+      MessageBody: "Rollback notification"
+      QueueUrl: "${{ .workflowInputs.queueUrl }}"
 
-  - name: logResult
-    type: action
-    action: newrelic.ingest.sendLogs
-    version: 1
-    inputs:
-      logs:
-        - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
+- name: logResult
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
 ```
 
 ステップが失敗した場合でもワークフローの実行を続行するには、 `ignoreErrors: true`を使用します。
@@ -85,26 +92,58 @@ input を使用して、ワークフローを複製するのではなく、環�
 * サービスからのエラーメッセージ
 * タイムスタンプ
 
+**例**：失敗したHTTP呼び出しの後にエラーの詳細をログに記録する：
+
+```yaml
+- name: callAPI
+  type: action
+  action: http.post
+  version: 1
+  ignoreErrors: true
+  inputs:
+    url: "${{ .workflowInputs.apiUrl }}"
+
+- name: checkResult
+  type: switch
+  switch:
+    - condition: "${{ .steps.callAPI.outputs.success == false }}"
+      next: logAPIError
+  next: end
+
+- name: logAPIError
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Step failed: callAPI"
+        attributes:
+          action: "http.post"
+          success: "${{ .steps.callAPI.outputs.success }}"
+          errorMessage: "${{ .steps.callAPI.outputs.errorMessage }}"
+          timestamp: "${{ .workflowConstants.startedAt }}"
+```
+
 ## 認証情報の保護
 
-すべての機密値を New Relic のシークレット マネージャーに保存します。ワークフロー定義に資格情報をハードコードしないでください。
+すべての機密値はNew Relicのシークレットマネージャーに保存してください。ワークフロー定義には、認証情報を絶対にハードコードしないでください。承認ゲートやロール制限などのワークフローレベルのアクセス制御については、[「セキュリティ」](#security)を参照してください。
 
 ### シークレットマネージャーを使用する
 
 AWS 認証情報、API トークン、パスワードを保存します。
 
-```yaml
-  mutation {
-    secretsManagementCreateSecret(
-      scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
-      namespace: "aws"
-      key: "awsAccessKeyId"
-      description: "AWS Access Key ID for workflow automation"
-      value: "YOUR_AWS_ACCESS_KEY_ID"
-    ) {
-      key
-    }
+```graphql
+mutation {
+  secretsManagementCreateSecret(
+    scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
+    namespace: "aws"
+    key: "awsAccessKeyId"
+    description: "AWS Access Key ID for workflow automation"
+    value: "YOUR_AWS_ACCESS_KEY_ID"
+  ) {
+    key
   }
+}
 ```
 
 参照秘密: `${{ :secrets:awsAccessKeyId }}`
@@ -126,14 +165,36 @@ IAM ユーザー アクセス キーを使用する場合:
 SQS の**AWS IAM ポリシーの例**:
 
 ```json
-  {
-    "Effect": "Allow",
-    "Action": "sqs:SendMessage",
-    "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
-  }
+{
+  "Effect": "Allow",
+  "Action": "sqs:SendMessage",
+  "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
+}
 ```
 
 これにより、特定の 1 つのキューへのアクセスが制限されます。
+
+### アクセス制限のある認証情報には、共有可能なシークレットを使用してください。
+
+アカウントまたは組織の権限を持つすべてのユーザーは、標準のシークレットにアクセスできます。特定のユーザー、グループ、またはシステムIDに明示的なアクセス権を付与して、認証情報にアクセスできるユーザーを正確に制御する必要がある場合は、共有可能なシークレットを使用してください。
+
+ワークフロー定義内の共有可能なシークレットは、標準のシークレットと同じ`${{ :secrets:<keyName> }}`構文を使用して参照します。シークレットの参照方法ではなく、アクセスの管理方法に違いがあります。
+
+次のような状況では、共有可能なシークレットを優先して使用してください：
+
+* 認証情報は特定のチームのみが利用できる必要があります。
+* 複数のワークフローは、個別の資格情報に対して独立したアクセス権を持つ必要があります
+* 自動化されたプロセスはシークレットにアクセスする必要がありますが、個々のユーザーはアクセスするべきではない場合。
+
+実行時に、ワークフローエンジンは、ワークフローをトリガーしたプリンシパル（ユーザー、スケジュールされたトリガー、またはワークフローの代理として機能するWebhook）が、参照されている各シークレットへのアクセス権を持っているかどうかを確認します。プリンシパルがアクセス権を持っていない場合、ワークフローは失敗します。
+
+Webhook、スケジュール、またはその他の自動化されたプロセスによってトリガーされるワークフローの場合は、ワークフローのシステムIDにアクセス権を付与してください。New Relicの各自動化されたプロセスには一意のシステムIDがあり、そのIDに共有可能なシークレットへのアクセス権を付与すると、実行時にワークフローへそのシークレットの読み取りアクセス権が与えられます。
+
+<Callout variant="important">
+共有可能なシークレットを削除したり、そのアクセス権を取り消したりすると、それを参照するワークフローの実行はすべて失敗します。
+</Callout>
+
+共有可能なシークレットの作成、ワークフローへのアクセス権の付与、権限の管理については、[シークレット管理サービス](/docs/apis/nerdgraph/examples/nerdgraph-api-secret-management-service/#sharable-secrets)をご覧ください。
 
 ## 生産前にテストする
 
@@ -176,19 +237,42 @@ SQS の**AWS IAM ポリシーの例**:
 クエリ結果を保存し、複数回参照します。
 
 ```yaml
-  - name: getAlertDetails
-    action: newrelic.nerdgraph.execute
+- name: getAlertDetails
+  action: newrelic.nerdgraph.execute
 
-  - name: sendToSlack
-    inputs:
-      text: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: sendToSlack
+  inputs:
+    text: "${{ .steps.getAlertDetails.outputs.data }}"
 
-  - name: updateJira
-    inputs:
-      body: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: updateJira
+  inputs:
+    body: "${{ .steps.getAlertDetails.outputs.data }}"
 ```
 
 **禁止事項**: Slack と Jira について個別に詳細をまとめます。
+
+### セレクターを使用してステップの出力を制限する
+
+アクションが大きなレスポンスを返す場合は、`selectors`を使用して、後続のステップで必要となるフィールドのみを抽出してください。これにより、ステップ間で渡されるデータが削減され、式の可読性が維持されます。
+
+**例**：NerdGraphの完全な応答を渡す代わりに、エンティティ名と重大度を抽出する：
+
+```yaml
+- name: getAlertDetails
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
+  inputs:
+    graphql: |
+      { actor { entity(guid: "${{ .workflowInputs.entityGuid }}") { name alertSeverity } } }
+    selectors:
+      - name: entityName
+        expression: ".data.actor.entity.name"
+      - name: severity
+        expression: ".data.actor.entity.alertSeverity"
+```
+
+後続のステップでは、抽出された値を直接参照してください：`${{ .steps.getAlertDetails.outputs.data.actor.entity.name }}`の代わりに`${{ .steps.getAlertDetails.outputs.entityName }}`。
 
 ## 監視し、維持する
 
@@ -235,7 +319,7 @@ SQS の**AWS IAM ポリシーの例**:
 何を、いつ、誰が行ったかを説明します。
 
 <Callout variant="important">
-  CPU 使用率が 10 分間 80% を超えると、EC2 インスタンスのサイズが自動的に変更されます。 Slack 経由で DevOps チームに通知します。オンコールエンジニアがインフラストラクチャコストを管理するために使用します。
+CPU 使用率が 10 分間 80% を超えると、EC2 インスタンスのサイズが自動的に変更されます。 Slack 経由で DevOps チームに通知します。オンコールエンジニアがインフラストラクチャコストを管理するために使用します。
 </Callout>
 
 ### 複雑なロジックにコメントを追加する
@@ -243,26 +327,26 @@ SQS の**AWS IAM ポリシーの例**:
 条件付きロジックまたはループを使用する場合は、ロジックを説明します。
 
 ```yaml
-  - name: checkCPU
-    # Query CPU for last 10 minutes to avoid false positives
-    type: action
-    action: newrelic.nerdgraph.execute
-    version: 1
+- name: checkCPU
+  # Query CPU for last 10 minutes to avoid false positives
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
 
-  - name: decideAction
-    # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
-    type: switch
-    switch:
-      - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
-        next: resizeInstance
-      - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
-        next: sendWarning
-    next: noAction
+- name: decideAction
+  # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
+  type: switch
+  switch:
+    - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
+      next: resizeInstance
+    - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
+      next: sendWarning
+  next: noAction
 ```
 
 ## セキュリティ
 
-ワークフローとそれがアクセスするリソースを保護します。
+ワークフローと、それらがアクセスするリソースを保護してください。認証情報とシークレットの管理については、[安全な認証情報](#secure-credentials)を参照してください。
 
 ### 破壊的な操作には承認ゲートを使用する
 
@@ -296,19 +380,19 @@ SQS の**AWS IAM ポリシーの例**:
 ## 関連トピック [#related-topics]
 
 <DocTiles>
-  <DocTile title="ワークフローの制限" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
-    タイムアウト、レート制限、システム制約を理解する
-  </DocTile>
+<DocTile title="ワークフローの制限" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
+タイムアウト、レート制限、システム制約を理解する
+</DocTile>
 
-  <DocTile title="トラブルシューティング" path="/docs/workflow-automation/troubleshooting">
-    一般的なワークフローのエラーや失敗をデバッグする
-  </DocTile>
+<DocTile title="トラブルシューティング" path="/docs/workflow-automation/troubleshooting">
+一般的なワークフローのエラーや失敗をデバッグする
+</DocTile>
 
-  <DocTile title="ワークフロー自動化API" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
-    CI/CD のワークフローをプログラムで管理する
-  </DocTile>
+<DocTile title="ワークフロー自動化API" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
+CI/CD のワークフローをプログラムで管理する
+</DocTile>
 
-  <DocTile title="ワークフローの例" path="/docs/workflow-automation/workflow-examples/workflow-examples">
-    実際のワークフローに適用されたベストプラクティスを確認する
-  </DocTile>
+<DocTile title="ワークフローの例" path="/docs/workflow-automation/workflow-examples/workflow-examples">
+実際のワークフローに適用されたベストプラクティスを確認する
+</DocTile>
 </DocTiles>

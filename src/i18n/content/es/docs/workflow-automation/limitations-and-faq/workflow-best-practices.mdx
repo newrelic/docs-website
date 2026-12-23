@@ -5,8 +5,15 @@ tags:
   - workflow
   - best practices
   - workflow automation best practices
-metaDescription: 'Build reliable, maintainable workflows that handle errors gracefully and scale with your operations.'
-freshnessValidatedDate: '2026-02-24T00:00:00.000Z'
+  - secrets management
+  - sharable secrets
+  - credential security
+  - error handling
+  - workflow security
+  - AWS IAM
+  - workflow performance
+metaDescription: 'Best practices for New Relic Workflow Automation: secure credentials with secrets management and sharable secrets, handle errors, test workflows, and optimize performance.'
+freshnessValidatedDate: '2026-12-02T00:00:00.000Z'
 translationType: machine
 ---
 
@@ -27,10 +34,10 @@ Emplee el parámetro de entrada para hacer que el flujo de trabajo sea reutiliza
 **Ejemplo**: Un EC2 redimensiona el flujo de trabajo con región y parámetro de tipo de instancia:
 
 ```yaml
-  inputs:
-    awsRegion: us-east-1
-    instanceType: t3.medium
-    instanceId: i-1234567890abcdef0
+inputs:
+  awsRegion: us-east-1
+  instanceType: t3.medium
+  instanceId: i-1234567890abcdef0
 ```
 
 Esto reemplaza la creación de un flujo de trabajo separado para cada región o tipo de instancia.
@@ -53,25 +60,25 @@ Cuando los pasos críticos puedan fallar, agrega acciones de respaldo que notifi
 **Ejemplo**: Enviar notificación de Slack incluso si falla un paso usando `ignoreErrors`:
 
 ```yaml
-  - name: sendNotification
-    type: action
-    action: aws.execute.api
-    version: 1
-    ignoreErrors: true
-    inputs:
-      service: sqs
-      api: send_message
-      parameters:
-        MessageBody: "Rollback notification"
-        QueueUrl: "${{ .workflowInputs.queueUrl }}"
+- name: sendNotification
+  type: action
+  action: aws.execute.api
+  version: 1
+  ignoreErrors: true
+  inputs:
+    service: sqs
+    api: send_message
+    parameters:
+      MessageBody: "Rollback notification"
+      QueueUrl: "${{ .workflowInputs.queueUrl }}"
 
-  - name: logResult
-    type: action
-    action: newrelic.ingest.sendLogs
-    version: 1
-    inputs:
-      logs:
-        - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
+- name: logResult
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
 ```
 
 Emplee `ignoreErrors: true` para continuar la ejecución del flujo de trabajo incluso si falla un paso.
@@ -85,26 +92,58 @@ Incluya estos detalles en los logs de errores:
 * mensaje de error del servicio
 * Timestamp
 
+**Ejemplo**: registrar los detalles del error después de una llamada HTTP fallida:
+
+```yaml
+- name: callAPI
+  type: action
+  action: http.post
+  version: 1
+  ignoreErrors: true
+  inputs:
+    url: "${{ .workflowInputs.apiUrl }}"
+
+- name: checkResult
+  type: switch
+  switch:
+    - condition: "${{ .steps.callAPI.outputs.success == false }}"
+      next: logAPIError
+  next: end
+
+- name: logAPIError
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Step failed: callAPI"
+        attributes:
+          action: "http.post"
+          success: "${{ .steps.callAPI.outputs.success }}"
+          errorMessage: "${{ .steps.callAPI.outputs.errorMessage }}"
+          timestamp: "${{ .workflowConstants.startedAt }}"
+```
+
 ## Credenciales seguras
 
-Almacena todos los valores confidenciales en el administrador de secretos de New Relic. Nunca incluya credenciales codificadas directamente en las definiciones de flujo de trabajo.
+Almacene todos los valores confidenciales en el gestor de secretos de New Relic. Nunca codifique de forma rígida las credenciales en las definiciones de flujo de trabajo. Para los controles de acceso a nivel de flujo de trabajo, como las puertas de aprobación y las restricciones de roles, consulte [Seguridad](#security).
 
 ### Emplee el administrador de secretos
 
 Almacena las credenciales AWS, el token API y las contraseñas:
 
-```yaml
-  mutation {
-    secretsManagementCreateSecret(
-      scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
-      namespace: "aws"
-      key: "awsAccessKeyId"
-      description: "AWS Access Key ID for workflow automation"
-      value: "YOUR_AWS_ACCESS_KEY_ID"
-    ) {
-      key
-    }
+```graphql
+mutation {
+  secretsManagementCreateSecret(
+    scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
+    namespace: "aws"
+    key: "awsAccessKeyId"
+    description: "AWS Access Key ID for workflow automation"
+    value: "YOUR_AWS_ACCESS_KEY_ID"
+  ) {
+    key
   }
+}
 ```
 
 Secretos de referencia: `${{ :secrets:awsAccessKeyId }}`
@@ -126,14 +165,36 @@ Conceder solo las licencias necesarias. Comience con licencias de solo lectura y
 **Ejemplo de política de AWS IAM** para SQS:
 
 ```json
-  {
-    "Effect": "Allow",
-    "Action": "sqs:SendMessage",
-    "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
-  }
+{
+  "Effect": "Allow",
+  "Action": "sqs:SendMessage",
+  "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
+}
 ```
 
 Esto restringe el acceso a una cola específica.
+
+### Use secretos compartibles para credenciales de acceso restringido
+
+Todos los usuarios con permisos de cuenta u organización pueden acceder a los secretos estándar. Use un secreto compartible cuando necesite controlar exactamente quién puede acceder a una credencial —otorgando acceso explícito a usuarios, grupos o identidades del sistema específicos.
+
+Hace referencia a los secretos compartibles en las definiciones de flujo de trabajo usando la misma sintaxis `${{ :secrets:<keyName> }}` que para los secretos estándar. La diferencia está en cómo se administra el acceso, no en cómo se hace referencia al secreto.
+
+Prefiera los secretos compartibles en estas situaciones:
+
+* Una credencial debería estar disponible solo para equipos específicos.
+* Múltiples flujos de trabajo deberían tener acceso independiente a credenciales separadas
+* Un proceso automatizado debería acceder a un secreto, pero los usuarios individuales no
+
+En tiempo de ejecución, el motor del flujo de trabajo comprueba si la entidad principal que activó el flujo de trabajo —el usuario, el activador programado o el webhook que actúa en nombre del flujo de trabajo— tiene acceso a cada secreto referenciado. Si la entidad principal no tiene acceso, el flujo de trabajo falla.
+
+Para flujos de trabajo activados por webhooks, programaciones u otros procesos automatizados, conceda acceso a la identidad del sistema del flujo de trabajo. Cada proceso automatizado en New Relic tiene una identidad del sistema única, y conceder a esa identidad acceso a un secreto compartible da al flujo de trabajo acceso de lectura al secreto durante el tiempo de ejecución.
+
+<Callout variant="important">
+Si elimina un secreto compartible o revoca su acceso, cualquier ejecución de flujo de trabajo que haga referencia a él fallará.
+</Callout>
+
+Para crear un secreto compartible, conceder acceso a un flujo de trabajo y gestionar permisos, consulte [Servicio de gestión de secretos](/docs/apis/nerdgraph/examples/nerdgraph-api-secret-management-service/#sharable-secrets).
 
 ## Prueba antes de la producción
 
@@ -176,19 +237,42 @@ Crea flujos de trabajo eficientes que se ejecuten rápidamente.
 Almacena los resultados de la consulta y haz referencia a ellos varias veces:
 
 ```yaml
-  - name: getAlertDetails
-    action: newrelic.nerdgraph.execute
+- name: getAlertDetails
+  action: newrelic.nerdgraph.execute
 
-  - name: sendToSlack
-    inputs:
-      text: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: sendToSlack
+  inputs:
+    text: "${{ .steps.getAlertDetails.outputs.data }}"
 
-  - name: updateJira
-    inputs:
-      body: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: updateJira
+  inputs:
+    body: "${{ .steps.getAlertDetails.outputs.data }}"
 ```
 
 **No**: consulte los detalles de alerta por separado para Slack y Jira.
+
+### Use selectores para limitar la salida del paso
+
+Cuando una acción devuelva una respuesta extensa, use `selectors` para extraer solo los campos que necesiten los pasos posteriores. Esto reduce los datos que se pasan entre los pasos y mantiene legibles las expresiones.
+
+**Ejemplo**: extraiga el nombre de la entidad y la gravedad en lugar de pasar la respuesta completa de NerdGraph:
+
+```yaml
+- name: getAlertDetails
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
+  inputs:
+    graphql: |
+      { actor { entity(guid: "${{ .workflowInputs.entityGuid }}") { name alertSeverity } } }
+    selectors:
+      - name: entityName
+        expression: ".data.actor.entity.name"
+      - name: severity
+        expression: ".data.actor.entity.alertSeverity"
+```
+
+Haga referencia a los valores extraídos directamente en los pasos posteriores: `${{ .steps.getAlertDetails.outputs.entityName }}` en lugar de `${{ .steps.getAlertDetails.outputs.data.actor.entity.name }}`.
 
 ## Monitorear y mantener
 
@@ -235,7 +319,7 @@ Haga que el flujo de trabajo sea fácil de entender.
 Explica qué, cuándo y quién:
 
 <Callout variant="important">
-  Cambia el tamaño automáticamente de las instancias EC2 cuando la CPU supera el 80% durante 10 minutos. Notifica al equipo de DevOps a través de Slack. Empleado por el ingeniero de guardia para gestionar los costos de infraestructura.
+Cambia el tamaño automáticamente de las instancias EC2 cuando la CPU supera el 80% durante 10 minutos. Notifica al equipo de DevOps a través de Slack. Empleado por el ingeniero de guardia para gestionar los costos de infraestructura.
 </Callout>
 
 ### Agrega comentarios para la lógica compleja.
@@ -243,26 +327,26 @@ Explica qué, cuándo y quién:
 Cuando emplee lógica condicional o bucles, explique la lógica:
 
 ```yaml
-  - name: checkCPU
-    # Query CPU for last 10 minutes to avoid false positives
-    type: action
-    action: newrelic.nerdgraph.execute
-    version: 1
+- name: checkCPU
+  # Query CPU for last 10 minutes to avoid false positives
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
 
-  - name: decideAction
-    # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
-    type: switch
-    switch:
-      - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
-        next: resizeInstance
-      - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
-        next: sendWarning
-    next: noAction
+- name: decideAction
+  # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
+  type: switch
+  switch:
+    - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
+      next: resizeInstance
+    - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
+      next: sendWarning
+  next: noAction
 ```
 
 ## Seguridad
 
-Proteger el flujo de trabajo y los recursos a los que acceden.
+Proteja los flujos de trabajo y los recursos a los que acceden. Para la gestión de credenciales y secretos, consulte [Credenciales seguras](#secure-credentials).
 
 ### Emplee puertas de aprobación para operaciones destructivas
 
@@ -296,19 +380,19 @@ La automatización de flujos de trabajo generará registros de eventos de las ej
 ## Temas relacionados [#related-topics]
 
 <DocTiles>
-  <DocTile title="Límites del flujo de trabajo" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
-    Comprender los tiempos de espera, los límites de tasa y las restricciones del sistema
-  </DocTile>
+<DocTile title="Límites del flujo de trabajo" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
+Comprender los tiempos de espera, los límites de tasa y las restricciones del sistema
+</DocTile>
 
-  <DocTile title="Resolución de problemas" path="/docs/workflow-automation/troubleshooting">
-    Depurar errores y fallas comunes en los flujos de trabajo
-  </DocTile>
+<DocTile title="Resolución de problemas" path="/docs/workflow-automation/troubleshooting">
+Depurar errores y fallas comunes en los flujos de trabajo
+</DocTile>
 
-  <DocTile title="APIs de automatización de flujos de trabajo" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
-    Administre flujos de trabajo programáticamente para CI/CD
-  </DocTile>
+<DocTile title="APIs de automatización de flujos de trabajo" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
+Administre flujos de trabajo programáticamente para CI/CD
+</DocTile>
 
-  <DocTile title="Ejemplos de flujo de trabajo" path="/docs/workflow-automation/workflow-examples/workflow-examples">
-    Vea las mejores prácticas aplicadas en flujos de trabajo reales
-  </DocTile>
+<DocTile title="Ejemplos de flujo de trabajo" path="/docs/workflow-automation/workflow-examples/workflow-examples">
+Vea las mejores prácticas aplicadas en flujos de trabajo reales
+</DocTile>
 </DocTiles>

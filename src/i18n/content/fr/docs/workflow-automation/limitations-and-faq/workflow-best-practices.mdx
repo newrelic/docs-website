@@ -5,8 +5,15 @@ tags:
   - workflow
   - best practices
   - workflow automation best practices
-metaDescription: 'Build reliable, maintainable workflows that handle errors gracefully and scale with your operations.'
-freshnessValidatedDate: '2026-02-24T00:00:00.000Z'
+  - secrets management
+  - sharable secrets
+  - credential security
+  - error handling
+  - workflow security
+  - AWS IAM
+  - workflow performance
+metaDescription: 'Best practices for New Relic Workflow Automation: secure credentials with secrets management and sharable secrets, handle errors, test workflows, and optimize performance.'
+freshnessValidatedDate: '2026-12-02T00:00:00.000Z'
 translationType: machine
 ---
 
@@ -27,10 +34,10 @@ Utilisez des paramètres d&apos;entrée pour rendre le workflow réutilisable da
 **Exemple**: Un workflow de redimensionnement EC2 avec paramètres de région et de type d&apos;instance :
 
 ```yaml
-  inputs:
-    awsRegion: us-east-1
-    instanceType: t3.medium
-    instanceId: i-1234567890abcdef0
+inputs:
+  awsRegion: us-east-1
+  instanceType: t3.medium
+  instanceId: i-1234567890abcdef0
 ```
 
 Cela remplace la création d&apos;un workflow distinct pour chaque région ou instance de type d&apos;.
@@ -53,25 +60,25 @@ Lorsque des étapes critiques peuvent échouer, prévoyez des actions de repli q
 **Exemple**: Envoyer une notification Slack même si une étape échoue en utilisant `ignoreErrors`:
 
 ```yaml
-  - name: sendNotification
-    type: action
-    action: aws.execute.api
-    version: 1
-    ignoreErrors: true
-    inputs:
-      service: sqs
-      api: send_message
-      parameters:
-        MessageBody: "Rollback notification"
-        QueueUrl: "${{ .workflowInputs.queueUrl }}"
+- name: sendNotification
+  type: action
+  action: aws.execute.api
+  version: 1
+  ignoreErrors: true
+  inputs:
+    service: sqs
+    api: send_message
+    parameters:
+      MessageBody: "Rollback notification"
+      QueueUrl: "${{ .workflowInputs.queueUrl }}"
 
-  - name: logResult
-    type: action
-    action: newrelic.ingest.sendLogs
-    version: 1
-    inputs:
-      logs:
-        - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
+- name: logResult
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Notification sent: ${{ .steps.sendNotification.outputs.success }}"
 ```
 
 Utilisez `ignoreErrors: true` pour poursuivre l&apos;exécution workflow même si une étape échoue.
@@ -85,26 +92,58 @@ Veuillez inclure ces détails dans les logs des erreurs :
 * message d&apos;erreur du service
 * horodatage
 
+**Exemple**: enregistrez les détails de l’erreur dans le log après l’échec d’un appel HTTP :
+
+```yaml
+- name: callAPI
+  type: action
+  action: http.post
+  version: 1
+  ignoreErrors: true
+  inputs:
+    url: "${{ .workflowInputs.apiUrl }}"
+
+- name: checkResult
+  type: switch
+  switch:
+    - condition: "${{ .steps.callAPI.outputs.success == false }}"
+      next: logAPIError
+  next: end
+
+- name: logAPIError
+  type: action
+  action: newrelic.ingest.sendLogs
+  version: 1
+  inputs:
+    logs:
+      - message: "Step failed: callAPI"
+        attributes:
+          action: "http.post"
+          success: "${{ .steps.callAPI.outputs.success }}"
+          errorMessage: "${{ .steps.callAPI.outputs.errorMessage }}"
+          timestamp: "${{ .workflowConstants.startedAt }}"
+```
+
 ## Identifiants sécurisés
 
-Stockez toutes les données sensibles dans le gestionnaire de secrets de New Relic. Ne jamais intégrer en dur les informations d&apos;identification dans les définitions workflow.
+Stockez toutes les données sensibles dans le gestionnaire de secrets de New Relic. Ne codez jamais en dur les informations d’identification dans les définitions de workflow. Pour les contrôles d’accès au niveau du workflow, tels que les portes d’approbation et les restrictions de rôle, consultez la section [Sécurité](#security).
 
 ### Utiliser le gestionnaire de secrets
 
 Stockez les identifiants AWS, les jetons API et les mots de passe :
 
-```yaml
-  mutation {
-    secretsManagementCreateSecret(
-      scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
-      namespace: "aws"
-      key: "awsAccessKeyId"
-      description: "AWS Access Key ID for workflow automation"
-      value: "YOUR_AWS_ACCESS_KEY_ID"
-    ) {
-      key
-    }
+```graphql
+mutation {
+  secretsManagementCreateSecret(
+    scope: {type: ACCOUNT id: "YOUR_NR_ACCOUNT_ID"}
+    namespace: "aws"
+    key: "awsAccessKeyId"
+    description: "AWS Access Key ID for workflow automation"
+    value: "YOUR_AWS_ACCESS_KEY_ID"
+  ) {
+    key
   }
+}
 ```
 
 Secrets de référence : `${{ :secrets:awsAccessKeyId }}`
@@ -126,14 +165,36 @@ N&apos;accordez que les autorisations requises. Commencez par un accès en lectu
 **Exemple de stratégie AWS IAM** pour SQS :
 
 ```json
-  {
-    "Effect": "Allow",
-    "Action": "sqs:SendMessage",
-    "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
-  }
+{
+  "Effect": "Allow",
+  "Action": "sqs:SendMessage",
+  "Resource": "arn:aws:sqs:us-west-2:123456789012:my-queue"
+}
 ```
 
 Cela limite l&apos;accès à une file d&apos;attente spécifique.
+
+### Utilisez des secrets partageables pour les informations d’identification à accès restreint
+
+Tous les utilisateurs disposant d’autorisations de compte ou d’organisation peuvent accéder aux secrets standards. Utilisez un secret partageable lorsque vous devez contrôler exactement qui peut accéder à une information d’identification, en accordant un accès explicite à des utilisateurs, des groupes ou des identités système spécifiques.
+
+Vous référencez les secrets partageables dans les définitions de workflow en utilisant la même syntaxe `${{ :secrets:<keyName> }}` que pour les secrets standards. La différence réside dans la façon dont l’accès est géré, et non dans la façon dont vous référencez le secret.
+
+Privilégiez les secrets partageables dans ces situations :
+
+* Un identifiant ne devrait être accessible qu’à des équipes spécifiques
+* Plusieurs workflow devraient avoir un accès indépendant à des identifiants distincts
+* Un processus automatisé devrait accéder à un secret, mais pas les utilisateurs individuels
+
+À l’exécution, le moteur de workflow vérifie si le principal qui a déclenché le workflow (l’utilisateur, le déclencheur planifié ou le webhook agissant au nom du workflow) a accès à chaque secret référencé. Si le principal n’a pas accès, le workflow échoue.
+
+Pour les workflow déclenchés par des webhooks, des planifications, ou d’autres processus automatisés, accordez l’accès à l’identité système du workflow. Chaque processus automatisé dans New Relic possède une identité système unique, et accorder à cette identité l’accès à un secret partageable donne au workflow un accès en lecture au secret lors de l’exécution.
+
+<Callout variant="important">
+Si vous supprimez un secret partageable, ou révoquez son accès, toute exécution de workflow qui le référence échouera.
+</Callout>
+
+Pour créer un secret partageable, accorder l’accès à un workflow, et gérer les autorisations, consultez le [Service de gestion des secrets](/docs/apis/nerdgraph/examples/nerdgraph-api-secret-management-service/#sharable-secrets).
 
 ## Test avant production
 
@@ -176,19 +237,42 @@ Mettez en place un workflow efficace qui s&apos;exécute rapidement.
 Stockez les résultats de la requête et consultez-les à plusieurs reprises :
 
 ```yaml
-  - name: getAlertDetails
-    action: newrelic.nerdgraph.execute
+- name: getAlertDetails
+  action: newrelic.nerdgraph.execute
 
-  - name: sendToSlack
-    inputs:
-      text: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: sendToSlack
+  inputs:
+    text: "${{ .steps.getAlertDetails.outputs.data }}"
 
-  - name: updateJira
-    inputs:
-      body: "${{ .steps.getAlertDetails.outputs.data }}"
+- name: updateJira
+  inputs:
+    body: "${{ .steps.getAlertDetails.outputs.data }}"
 ```
 
 **À éviter**: demander les détails des alertes séparément pour Slack et Jira.
+
+### Utiliser des sélecteurs pour limiter la sortie de l’étape
+
+Lorsqu’une action renvoie une réponse volumineuse, utilisez `selectors` pour extraire uniquement les champs dont les étapes suivantes ont besoin. Cela réduit les données transmises entre les étapes et garde les expressions lisibles.
+
+**Exemple**: extraire le nom de l’entité et la sévérité au lieu de transmettre la réponse NerdGraph complète :
+
+```yaml
+- name: getAlertDetails
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
+  inputs:
+    graphql: |
+      { actor { entity(guid: "${{ .workflowInputs.entityGuid }}") { name alertSeverity } } }
+    selectors:
+      - name: entityName
+        expression: ".data.actor.entity.name"
+      - name: severity
+        expression: ".data.actor.entity.alertSeverity"
+```
+
+Référencez les valeurs extraites directement dans les étapes suivantes : `${{ .steps.getAlertDetails.outputs.entityName }}` au lieu de `${{ .steps.getAlertDetails.outputs.data.actor.entity.name }}`.
 
 ## Monitorer et maintenir
 
@@ -235,7 +319,7 @@ Simplifiez le workflow.
 Expliquez quoi, quand et qui :
 
 <Callout variant="important">
-  Redimensionne automatiquement les instances EC2 lorsque le processeur dépasse 80 % pendant 10 minutes. Notifie l&apos;équipe DevOps via Slack. Utilisé par les ingénieurs de garde pour gérer les coûts d&apos;infrastructure.
+Redimensionne automatiquement les instances EC2 lorsque le processeur dépasse 80 % pendant 10 minutes. Notifie l&apos;équipe DevOps via Slack. Utilisé par les ingénieurs de garde pour gérer les coûts d&apos;infrastructure.
 </Callout>
 
 ### Ajoutez des commentaires pour les logiques complexes
@@ -243,26 +327,26 @@ Expliquez quoi, quand et qui :
 Lorsque vous utilisez une logique conditionnelle ou des boucles, expliquez la logique :
 
 ```yaml
-  - name: checkCPU
-    # Query CPU for last 10 minutes to avoid false positives
-    type: action
-    action: newrelic.nerdgraph.execute
-    version: 1
+- name: checkCPU
+  # Query CPU for last 10 minutes to avoid false positives
+  type: action
+  action: newrelic.nerdgraph.execute
+  version: 1
 
-  - name: decideAction
-    # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
-    type: switch
-    switch:
-      - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
-        next: resizeInstance
-      - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
-        next: sendWarning
-    next: noAction
+- name: decideAction
+  # If CPU > 90%: resize, 70-90%: warn, < 70%: no action
+  type: switch
+  switch:
+    - condition: "${{ .steps.checkCPU.outputs.result > 90 }}"
+      next: resizeInstance
+    - condition: "${{ .steps.checkCPU.outputs.result > 70 }}"
+      next: sendWarning
+  next: noAction
 ```
 
 ## Sécurité
 
-Protéger les workflows et les ressources auxquelles ils accèdent.
+Protéger les workflow et les ressources auxquelles ils accèdent. Pour la gestion des identifiants et des secrets, voir [Identifiants sécurisés](#secure-credentials).
 
 ### Utiliser des mécanismes d&apos;approbation pour les opérations destructives
 
@@ -296,19 +380,19 @@ L&apos;automatisation des workflows générera des enregistrements d&apos;évén
 ## Sujets connexes [#related-topics]
 
 <DocTiles>
-  <DocTile title="Limites de workflow" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
-    Comprendre les délais d&apos;attente, les limites de débit et les contraintes du système
-  </DocTile>
+<DocTile title="Limites de workflow" path="/docs/workflow-automation/limitations-and-faq/workflow-limits">
+Comprendre les délais d&apos;attente, les limites de débit et les contraintes du système
+</DocTile>
 
-  <DocTile title="Dépannage" path="/docs/workflow-automation/troubleshooting">
-    Déboguer les erreurs et échecs courants des workflows
-  </DocTile>
+<DocTile title="Dépannage" path="/docs/workflow-automation/troubleshooting">
+Déboguer les erreurs et échecs courants des workflows
+</DocTile>
 
-  <DocTile title="API d'automatisation de workflows" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
-    Gérer les workflows par programmation pour la CI/CD
-  </DocTile>
+<DocTile title="API d'automatisation de workflows" path="/docs/workflow-automation/workflow-automation-apis/using-workflow-automation-api">
+Gérer les workflows par programmation pour la CI/CD
+</DocTile>
 
-  <DocTile title="Exemples de workflow" path="/docs/workflow-automation/workflow-examples/workflow-examples">
-    Voir les bonnes pratiques appliquées dans des workflows réels
-  </DocTile>
+<DocTile title="Exemples de workflow" path="/docs/workflow-automation/workflow-examples/workflow-examples">
+Voir les bonnes pratiques appliquées dans des workflows réels
+</DocTile>
 </DocTiles>

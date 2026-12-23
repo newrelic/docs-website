@@ -1,0 +1,355 @@
+---
+title: SAP - Cloud edition向けNew Relic オブザーバビリティをインストールして設定します。
+metaDescription: 'Deploy NR-OSC to your SAP BTP sub-account, configure your SAP landscape for monitoring, and verify telemetry is flowing to New Relic.'
+tags:
+  - SAP solutions
+  - Cloud edition
+  - BTP
+freshnessValidatedDate: '2026-12-03T00:00:00.000Z'
+contentType: onboarding-install
+audience:
+  - human
+  - ai
+surface:
+  - cli
+integration: sap-cloud-edition
+flow:
+  prev: /docs/sap-solutions/cloud-edition/intro
+  next: null
+translationType: machine
+---
+
+このページでは、SAP BTPにNew Relic Observability for SAP - Cloud Edition（<DNT>**NR-OSC**</DNT>）をインストールし、必要な設定を適用して、テレメトリーがNew Relicに送信されていることを検証します。約2時間を見込んでください。その大部分はBTPのプロビジョニング時間です。
+
+## 互換性と要件 [#requirements]
+
+### サポート対象
+
+* Cloud Foundry環境が有効化されたSAP BTP
+* SAP Cloud ALM
+* 事前構築済みのダッシュボードを備えたSAPサービスタイプ：Business Suite、S/4 HANA、およびクラウドインテグレーションアプリケーション
+
+### サポートされていない
+
+* BTPプラットフォームAPI、CF API、およびネイティブアプリケーションAPI
+
+### 必要なこと
+
+* BTP Global Adminアクセス — サブアカウントのエンタイトルメントを割り当てるため
+* BTPサブアカウントのアドミニストレーターアクセス — Cloud FoundryのセットアップおよびNR-OSCのデプロイメント用
+* Cloud ALM BTPサブアカウント管理者アクセス — Cloud ALM APIサービスインスタンスを作成するため
+* New Relicの<InlinePopover type="licenseKey" />およびアカウントID
+* NR Cloud Solution ZIPファイル（`.mtar`） — New Relicのアカウント担当者にお問い合わせください
+* インターネットアクセスを備えたBashターミナル
+
+<Steps>
+<Step>
+## 必要なツールをインストールしてください。 [#install-tools]
+
+### Cloud Foundry CLI
+
+最新バージョンのCloud Foundry CLI（最小v8）をインストールしてください。
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="macos">macOS</TabsBarItem> <TabsBarItem id="windows">Windows</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="macos">
+1. Homebrewがまだない場合は、インストールしてください：
+
+   ```bash
+   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+   ```
+
+   インストーラがHomebrewをPATHに追加するための「Next steps \[次のステップ]」コマンドを提供している場合は、それらを実行してください：
+
+   ```bash
+   echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+   eval "$(/opt/homebrew/bin/brew shellenv)"
+   ```
+
+   ターミナルを再起動し、確認してください： `brew --version`
+
+2. CF CLIのインストール：
+
+   ```bash
+   brew trust --formula cloudfoundry/tap/cf-cli
+   brew install cloudfoundry/tap/cf-cli@8
+   brew link cloudfoundry/tap/cf-cli@8
+   ```
+
+3. Verify \[確認]： `cf version`
+</TabsPageItem>
+
+<TabsPageItem id="windows">
+1. [CF CLI GitHubリリースページ](https://github.com/cloudfoundry/cli/releases)からWindows 64ビットのインストーラをダウンロードします。
+2. ZIPを展開し、`.exe`インストーラを実行してください。
+3. Verify \[確認]： `cf --version`
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+
+### MTA buildプラグイン
+
+```bash
+cf install-plugin multiapps
+```
+
+*証明書エラーが表示される場合は、代わりに`cf install-plugin multiapps -r CF-Community`を実行してください。*
+</Step>
+
+<Step>
+## BTPサブアカウントを設定してください [#configure-btp]
+
+NR-OSC専用のBTPサブアカウントをプロビジョニングし、その中でCloud Foundryを設定します。
+
+### Assign entitlements \[エンタイトルメントの割り当て]
+
+サブアカウントに以下のエンタイトルメントを割り当てるよう、<DNT>**BTP Global Administrator**</DNT>に依頼してください：
+
+<Callout variant="important">
+各サービス/スペースの組み合わせに対して1つのクォータを割り当ててください。ただし、<DNT>**PostgreSQL, Storage plan**</DNT>には2つのクォータが必要です。PostgreSQLのマルチゾーン可用性が必要な場合は、最低4つのクォータを割り当ててください。
+</Callout>
+
+| Entitlement\[エンタイトルメント]                      | プラン      |
+| -------------------------------------------- | -------- |
+| Cloud Foundry Environment \[Cloud Foundry環境] | 標準       |
+| XSUAA                                        | アプリケーション |
+| Destination Service \[宛先サービス]                | Lite     |
+| Connectivity Service \[接続サービス]               | Lite     |
+| Credential Store \[認証情報ストア]                  | 標準       |
+| PostgreSQL、Hyperscaler Option                | 標準       |
+| PostgreSQL、Hyperscaler Option                | ストレージ    |
+| Object Store\[オブジェクトストア]                     | 標準       |
+
+<Callout variant="tip">
+NR-OSCのデプロイメントはすべてのサービスインスタンスを自動的に作成します — 手動で作成する必要はありません。
+</Callout>
+
+<Callout variant="tip">
+SAP BTP上のPostgreSQLは、転送中の必須のSSL/TLS暗号化と、基盤となるハイパースケーラーインフラストラクチャを介した保存データの暗号化を使用します。
+</Callout>
+
+### Cloud Foundry環境を有効にしてください
+
+1. サブアカウントのアドミニストレーターとしてログインし、<DNT>**Overview**</DNT>をクリックして、<DNT>**CF Environment**</DNT>までスクロールし、<DNT>**Enable Cloud Foundry**</DNT>をクリックします。
+2. サービス<DNT>**Cloud Foundry Runtime**</DNT>、プラン<DNT>**Standard**</DNT>を選択します。コストへの影響を承認し、CFインスタンス名と組織名を提供してください。
+
+プロビジョニングには約15分かかります。準備が完了すると、インスタンスは<DNT>**Instances and Subscriptions**</DNT> &gt; <DNT>**Environments**</DNT>の下に表示されます。
+
+### スペースを作成し、クォータを設定してください。
+
+1. <DNT>**Cloud Foundry**</DNT> &gt; <DNT>**Spaces**</DNT>に移動し、<DNT>**Create Space**</DNT>をクリックします。`PRD`（または組織の基準に従って）という名前を付け、すべてのスペースロールをインストーラに割り当てます。
+
+2. <DNT>**Org Members**</DNT>に移動し、<DNT>**Org Manager**</DNT>ロールを持つユーザーを追加してください。
+
+3. <DNT>**Space Quotas**</DNT>に移動し、<DNT>**Create Space Quota**</DNT>をクリックして、次のように設定してください：
+
+   | プロパティ                                         | 価値             |
+   | --------------------------------------------- | -------------- |
+   | Space Memory (MB) \[スペースメモリ(MB)]              | 10,240 (10 GB) |
+   | Routes \[ルート]                                 | 1000           |
+   | Service Instances \[サービスインスタンス]               | 1000           |
+   | Memory per Instance (MB) \[インスタンスあたりのメモリ（MB）] | 16,384         |
+   | App Instances \[アプリインスタンス]                    | 1000           |
+   | Allow Paid Services \[有料サービスの許可]              | アクティブ化された (On) |
+
+4. <DNT>**Quota Assignments**</DNT>に移動してスペースを編集し、<DNT>**Org Quota**</DNT>から<DNT>**Space Quota**</DNT>に変更し、新しいクォータを選択して保存します。
+</Step>
+
+<Step>
+## ランドスケープアクセスの構成 [#configure-landscape]
+
+NR-OSC収集エンジンがSAPランドスケープで認証できるように、Cloud ALM APIサービスインスタンスとBTP Destination Serviceエントリを設定してください。
+
+### Cloud ALM APIサービスインスタンスを作成します。
+
+1. Cloud ALMのサブアカウントで、プラン<DNT>**Standard**</DNT>の<DNT>**SAP Cloud ALM API**</DNT>のエンタイトルメントを割り当てるよう<DNT>**BTP Global Administrator**</DNT>に依頼します。
+
+2. <DNT>**Instances and Subscriptions**</DNT> &gt; <DNT>**Create**</DNT>に移動し、以下を構成します：
+
+   * <DNT>**Service**</DNT>：SAP Cloud ALM API
+   * <DNT>**Plan**</DNT>：Standard \[標準]
+   * <DNT>**Runtime Environment**</DNT>: クラウドファウンドリー
+   * <DNT>**Space**</DNT>：BTPのアドミニストレーターに確認してください
+   * <DNT>**Instance Name**</DNT>：組織の基準に従う
+
+3. parameters \[パラメーター]タブで、[SAP Managing Scopes](https://help.sap.com/docs/cloud-alm/apis/managing-scopes)からJSONを貼り付けてください。`xsappname`をインスタンス名で更新します。
+
+   <Callout variant="important">
+   `write`または`delete`で終わるすべてのスコープを削除してください。`read`スコープのみを保持します — たとえば`$XSMASTERAPPNAME.calm-api.landscape.read`です。
+   </Callout>
+
+   ```json
+   {
+     "xs-security": {
+       "xsappname": "<your-instance-name>",
+       "authorities": [
+         "$XSMASTERAPPNAME.calm-api.analytics.providers.read",
+         "$XSMASTERAPPNAME.calm-api.analytics.read",
+         "$XSMASTERAPPNAME.calm-api.landscape.read",
+         "$XSMASTERAPPNAME.calm-api.metrics.read",
+         "$XSMASTERAPPNAME.calm-api.logs.read",
+         "$XSMASTERAPPNAME.calm-api.traces.read"
+       ],
+       "oauth2-configuration": {
+         "credential-types": ["binding-secret"]
+       }
+     }
+   }
+   ```
+
+4. <DNT>**Create**</DNT>をクリックします。インスタンスが<DNT>**Instances**</DNT>タブに表示されたら、省略記号（`...`）&gt; <DNT>**Create Service Key**</DNT>をクリックしてください。<DNT>**Key Type**</DNT>を`ClientId/Secret`に設定して作成し、JSONファイルをダウンロードします。安全に保存してください — 次のステップで資格情報が必要になります。
+
+### Destination Serviceエントリを作成します。
+
+<Callout variant="important">
+宛先の名前を正確に`NR_CALM_DESTINATION`に設定してください。他の名前にすると、データ収集ができなくなります。
+</Callout>
+
+1. NR-OSCデプロイメントのサブアカウントで、ユーザーに<DNT>**Destination Administrator**</DNT>と<DNT>**Subaccount Administrator**</DNT>のロールコレクションが割り当てられていることを確認します。
+
+2. <DNT>**Connectivity**</DNT> &gt; <DNT>**Destinations**</DNT> &gt; <DNT>**Create**</DNT> &gt; <DNT>**Create New Destination From Scratch**</DNT>の順に移動します。
+
+3. サービスキーの値を使用して、これらのプロパティを入力してください：
+
+   | プロパティ                                    | 価値                                                        |
+   | ---------------------------------------- | --------------------------------------------------------- |
+   | 名前                                       | `NR_CALM_DESTINATION`                                     |
+   | タイプ                                      | HTTP                                                      |
+   | 認証                                       | OAuth2ClientCredentials                                   |
+   | Proxy Type \[プロキシタイプ]                    | インターネット                                                   |
+   | Token Service URL Type \[トークンサービスURLタイプ] | Dedicated \[専用]                                           |
+   | クライアントID                                 | `clientId` サービスキーから                                       |
+   | Client Secret \[クライアントシークレット]            | `clientSecret` サービスキーから                                   |
+   | URL                                      | `endpoints.Api` サービスキーから — 末尾の`/api`パスを省略してください           |
+   | Token Service URL \[トークンサービスURL]         | `uaa.url` from service key + \[サービスキーから +] `/oauth/token` |
+
+4. <DNT>**Create**</DNT>をクリックし、<DNT>**Check Connection**</DNT>をクリックして確認します。
+
+   *接続チェックが失敗した場合は、パスの調整に注意しながら、サービスキーと照らし合わせてURLおよびToken Service URL \[トークンサービスURL]の値を確認してください。値が正しいと思われる場合は、ネットワークまたはセキュリティチームにご相談ください。*
+</Step>
+
+<Step>
+## NR-OSCのデプロイ [#deploy]
+
+1. New Relicのアカウント担当者が提供する`.mtar`インストレーションファイルをダウンロードしてください。
+
+2. Cloud Foundryにログインしてください。BTPサブアカウントの<DNT>**Overview**</DNT>タブでAPIエンドポイントを確認してください：
+
+   ```bash
+   cf login -a <your-api-endpoint>
+   ```
+
+3. 正しいorg \[組織] およびspace \[スペース] を指定していることを確認してください：
+
+   ```bash
+   cf target
+   ```
+
+4. Deploy\[デプロイ]：
+
+   ```bash
+   cf deploy <path-to-mtar-file> -e config.yaml
+   ```
+
+   デプロイメントには約30分かかります。
+
+   *デプロイメントが失敗した場合は、ターミナルの出力に表示される`operation_id`を使用してログを取得してください：`cf dmol -i <operation_id>`。エラーを修正して再デプロイしてください。*
+
+5. <DNT>**Instances and Subscriptions**</DNT> &gt; <DNT>**Instances**</DNT> の下にこれらのサービスインスタンスが存在することを確認して、デプロイメントを検証してください：`nr-sap-destination`、`nr-sap-postgres`、`nr-sap-uaa`、`nr-sap-connectivity`、`nr-sap-credstore`。
+
+### PostgreSQLのマルチゾーン可用性を有効にする（オプション）
+
+環境でPostgreSQLデータベースのマルチゾーン可用性（MZA）が必要な場合は、続行する前にこれらのステップを完了してください。PostgreSQLの<DNT>**Standard**</DNT>および<DNT>**Storage**</DNT>プランに対して十分なエンタイトルメントがあることを確認してください（それぞれ最小4クォータ）。
+
+1. <DNT>**Instances and Subscriptions**</DNT> &gt; <DNT>**Instances**</DNT>に移動し、<DNT>**PostgreSQL, Hyperscaler Option**</DNT>インスタンスを選択します。
+2. 右上の省略記号（`...`）をクリックし、<DNT>**Update**</DNT>を選択してください。
+3. ポップアップで<DNT>**Next**</DNT>をクリックし、<DNT>**Parameters**</DNT>タブを開きます。
+4. <DNT>**Multi AZ**</DNT>にチェックを入れて<DNT>**Update Instance**</DNT>をクリックします。
+
+### ロールコレクションの割り当て
+
+1. <DNT>**Security**</DNT> &gt; <DNT>**Users**</DNT>に移動し、初期設定を行うユーザーに<DNT>**NR\_Administrator**</DNT>を割り当ててください。
+
+2. ロールを反映させるために、数分待ってからBTPアカウントからログアウトし、再度ログインします。
+
+   事前提供されるロールコレクション：
+
+   | Role collection\[ロールコレクション] | Access\[アクセス]                                                           |
+   | --------------------------- | ----------------------------------------------------------------------- |
+   | `NR_Administrator`          | 完全な設定および管理アクセス                                                          |
+   | `NR_DPAdmin`                | Data provider configuration access \[データプロバイダー設定アクセス]                   |
+   | `NR_PromotionAdmins`        | Service type and system activation approval \[サービスタイプとシステムのアクティベーション承認] |
+   | `NR_Viewer`                 | Read-only access \[読み取り専用アクセス]                                          |
+
+### Webアプリケーションにアクセスしてください。
+
+1. <DNT>**Cloud Foundry**</DNT> &gt; <DNT>**Spaces**</DNT> &gt; <DNT>**PRD**</DNT> &gt; <DNT>**nr-sap-web-application**</DNT>の順に移動します。
+2. <DNT>**Mapped Routes**</DNT>の下にあるアプリケーションURLをクリックし、ブックマークします。
+3. IDプロバイダーを使用してログインします（初回の訪問時にプロンプトが表示されます）。
+
+### 初期セットアップの完了
+
+初回ログイン時に<DNT>**Set Up Observability for SAP - Cloud Edition**</DNT>ウィザードが開きます：
+
+1. New Relicの<DNT>**Account ID**</DNT>および<DNT>**Ingest License Key**</DNT>を入力します。地理的な場所に一致する<DNT>**OTLP Endpoint**</DNT>を選択します。<DNT>**Save &amp; Continue**</DNT>をクリックしてください。
+
+   *ロールエラーが表示される場合は、ロールの割り当てを確認し、数分待ってから再試行してください。*
+
+2. Cloud ALMからすべてのSAPシステムとサービスを検出するには、<DNT>**Sync Landscape**</DNT>をクリックします。
+
+   完了したら、<DNT>**Configuration**</DNT> &gt; <DNT>**Systems and Services**</DNT>に移動してください。検出されたシステムは、サービスタイプごとに2つのタブの下にグループ化されます：
+
+   | タブ                    | 説明                                                                              |
+   | --------------------- | ------------------------------------------------------------------------------- |
+   | Observed \[観測済み]      | 事前に構築されたNew Relicダッシュボードを備えたサービスタイプ。データ収集を直接有効にします。                             |
+   | Observable \[オブザーバブル] | データ収集が可能です；まずデータプロバイダーを設定してください。有効化およびカスタムダッシュボードについては、New Relicチームにお問い合わせください。 |
+</Step>
+
+<Step>
+## 監視を有効にする [#enable-monitoring]
+
+デフォルトでは、すべてのデータ収集は非アクティブになっています。最初にサービスタイプレベルで収集を有効にし、次にシステムレベルで有効にします。
+
+<Callout variant="important">
+追加の設定なしで、<DNT>**Observed**</DNT>タブの下にあるサービスタイプに対してのみ収集を有効にすることができます。<DNT>**Observable**</DNT>サービスタイプの場合は、まずデータプロバイダーを設定してください — [データプロバイダーの設定](/docs/sap-solutions/cloud-edition/monitor-and-manage#configure-data-providers)をご覧ください。
+</Callout>
+
+1. <DNT>**Configuration**</DNT>に移動し、次に<DNT>**Systems and Services**</DNT>に移動します。
+
+2. モニターするサービスタイプを見つけ、<DNT>**Collection**</DNT>の下にあるスライダーを切り替えます。
+
+3. サービスタイプ名をクリックして、そのシステムを表示します。個別のシステムを有効にするか、一括選択を使用します。複数の論理クライアントを持つシステムの場合、すべてのクライアントのデータが収集されます。
+
+   *サービスタイプまたはシステムを有効にすると、<DNT>**Staged (Pending Approval)**</DNT>状態になります。収集が開始される前に、<DNT>**NR\_PromotionAdmins**</DNT>ロールを持つユーザーが<DNT>**Operations**</DNT> &gt; <DNT>**Promotions**</DNT>で変更を承認する必要があります。*
+</Step>
+
+<Step>
+## インストールの確認 [#verify]
+
+1. 左側のパネルから<DNT>**Runtime**</DNT> &gt; <DNT>**Collection Runs**</DNT>に移動し、<DNT>**Start**</DNT>をクリックしてください。
+
+収集エンジンの起動から約5分以内に、次が表示されます：
+
+* <DNT>**Collection Runs**</DNT> で少なくとも1回の成功した実行が表示されます <DNT>**Recent Runs**</DNT>
+* <DNT>**Runtime**</DNT> &gt; <DNT>**Collection STATS**</DNT> &gt; <DNT>**Data Volume**</DNT>に、有効なテレメトリータイプのゼロ以外の値が表示されます
+* 事前に構築されたSAPダッシュボードは、New Relic内のSAPサービスタイプの<DNT>**[one.newrelic.com](https://one.newrelic.com) → Dashboards**</DNT>の下に表示されます
+
+約10分以内にデータが表示されない場合は、[トラブルシューティング](/docs/sap-solutions/abap-edition/troubleshooting)をご覧ください。
+</Step>
+</Steps>
+
+## 関連記事 [#related-articles]
+
+<DocTiles>
+<DocTile title="データ収集のモニターと管理" path="/docs/sap-solutions/cloud-edition/monitor-and-manage">
+収集の実行を管理し、データプロバイダーを設定し、変更を承認して、アンインストールを処理します。
+</DocTile>
+
+<DocTile title="トラブルシューティング" path="/docs/sap-solutions/abap-edition/troubleshooting">
+NR-OSCのデータ収集と接続に関する一般的な問題を診断して修正します。
+</DocTile>
+</DocTiles>

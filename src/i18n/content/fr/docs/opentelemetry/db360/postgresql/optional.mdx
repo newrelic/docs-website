@@ -1,0 +1,165 @@
+---
+title: Activez les informations détaillées
+tags:
+  - OpenTelemetry
+  - NRDOT
+  - PostgreSQL
+  - Optional configuration
+metaDescription: Optional configuration options for deeper insights into PostgreSQL monitoring with the NRDOT Collector
+freshnessValidatedDate: '2026-10-06T00:00:00.000Z'
+translationType: machine
+---
+
+Vous pouvez configurer les options suivantes pour obtenir des informations détaillées plus approfondies sur vos instances PostgreSQL :
+
+* [Activer TLS](#tls)
+* [Plans de requête pour les instructions d&apos;écriture](#query)
+
+## Activer TLS [#tls]
+
+Le champ `tls` est facultatif, mais l’omettre n’équivaut pas à désactiver TLS explicitement : la configuration par défaut du Récepteur définit déjà `insecure: false` et `insecure_skip_verify: true`, de sorte que les connexions sont chiffrées (`sslmode=require`), mais le certificat du serveur n’est pas vérifié à moins que vous ne définissiez `insecure_skip_verify: false` et ne fournissiez un `ca_file`. La plupart des instances Amazon RDS et Aurora imposent SSL/TLS, vous souhaiterez donc généralement ajouter cette vérification pour ces environnements.
+
+```yaml
+receivers:
+  nrpostgresql:
+    endpoint: <YOUR_HOST>:<YOUR_PORT>
+    username: <YOUR_DB_USERNAME>
+    password: <YOUR_DB_PASSWORD>
+    collection_interval: 30s
+    tls:
+      insecure: false
+      insecure_skip_verify: false
+      ca_file: <PATH_TO_CA_CERTIFICATE>
+      cert_file: <PATH_TO_CLIENT_CERTIFICATE>
+      key_file: <PATH_TO_CLIENT_KEY>
+```
+
+<Callout variant="tip">
+`cert_file`/`key_file` ne sont nécessaires que si votre serveur PostgreSQL requiert le protocole TLS mutuel (authentification par certificat client) ; la plupart des configurations n’ont besoin que de `ca_file` pour vérifier le serveur. Pour Amazon RDS/Aurora, téléchargez l’ [ensemble de certificats d’autorité de certification RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL-certificate-rotation.html) approprié et référencez-le dans `ca_file`. Laissez `insecure_skip_verify: true` (la valeur par défaut) uniquement pour les tests sur des instances avec des certificats auto-signés, jamais en production.
+</Callout>
+
+## Plans de requête pour les instructions d&apos;écriture [#query]
+
+Par défaut, `EXPLAIN` s&apos;exécute directement en tant qu&apos;utilisateur de monitoring, et PostgreSQL vérifie les privilèges de table lors de la planification. Cela signifie que les instructions de verrouillage de ligne ou d’écriture échouent avec `permission denied` à moins que l’utilisateur de monitoring n’ait un accès en écriture, ce qu’il ne devrait jamais avoir.
+
+Pour collecter les plans de requêtes pour les instructions de verrouillage ou d’écriture sans accorder d’accès en écriture à l’utilisateur du monitoring, créez une fonction auxiliaire `SECURITY DEFINER` et attribuez-lui un propriétaire dédié qui n’est pas un super-utilisateur.
+
+### Créez la fonction explain plan [#create-function]
+
+Créez la fonction suivante dans chaque base de données pour activer les plans `EXPLAIN` sur les requêtes de verrouillage/écriture.
+
+```sql
+CREATE OR REPLACE FUNCTION otel.explain_statement(l_query text)
+RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_plan json;
+    v_param_count int;
+    v_nulls text := '';
+    i int;
+BEGIN
+    SET TRANSACTION READ ONLY;
+    SET plan_cache_mode = force_generic_plan;
+
+    EXECUTE 'PREPARE otel_explain_stmt AS ' || l_query;
+
+    SELECT COALESCE(array_length(parameter_types, 1), 0) INTO v_param_count
+    FROM pg_prepared_statements WHERE name = 'otel_explain_stmt';
+
+    IF v_param_count > 0 THEN
+        FOR i IN 1..v_param_count LOOP
+            v_nulls := v_nulls || CASE WHEN i > 1 THEN ', ' ELSE '' END || 'null';
+        END LOOP;
+        v_nulls := '(' || v_nulls || ')';
+    END IF;
+
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE otel_explain_stmt' || v_nulls INTO v_plan;
+    DEALLOCATE otel_explain_stmt;
+    RETURN v_plan;
+EXCEPTION WHEN OTHERS THEN
+    IF EXISTS (SELECT 1 FROM pg_prepared_statements WHERE name = 'otel_explain_stmt') THEN
+        DEALLOCATE otel_explain_stmt;
+    END IF;
+    RAISE;
+END;
+$$;
+
+-- Own the function with a dedicated, non-superuser role. A SECURITY DEFINER
+-- function runs as its owner, so a superuser owner would let a compromised
+-- collector read password hashes (pg_authid), read server files, or run OS
+-- commands via COPY ... TO PROGRAM. Do not own it with a superuser, and do not
+-- grant the owner pg_read_all_data (that role can still read pg_authid).
+-- Roles are cluster-wide, so this only creates the role if it doesn't exist yet.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'otel_explain_owner') THEN
+        CREATE ROLE otel_explain_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+ALTER FUNCTION otel.explain_statement(text) OWNER TO otel_explain_owner;
+
+REVOKE ALL ON FUNCTION otel.explain_statement(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION otel.explain_statement(text) TO <YOUR_DB_USERNAME>;
+```
+
+### Trouvez les schémas et les propriétaires de vos tables [#find-owners]
+
+Exécutez la requête suivante dans chaque base de données où vous avez créé la fonction explain plan. Il liste chaque paire de schéma et de propriétaire pour vos tables, vues, vues matérialisées, et tables étrangères. Un schéma apparaît plus d&apos;une fois si différents rôles y possèdent des objets. Utilisez les schémas et les propriétaires à l&apos;étape suivante.
+
+```sql
+SELECT n.nspname AS schema, pg_get_userbyid(c.relowner) AS owner, count(*) AS relations
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','m','v','f')
+  AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND n.nspname !~ '^pg_'
+GROUP BY n.nspname, pg_get_userbyid(c.relowner)
+ORDER BY schema, owner;
+```
+
+### Accordez au propriétaire de la fonction l&apos;accès à vos tables [#grant-owner]
+
+Exécutez les instructions SQL suivantes en tant que superutilisateur, ou en tant que membre du rôle de propriétaire de la table, dans chaque base de données où vous avez créé la fonction de plan d&apos;exécution. Le propriétaire de la fonction a besoin de `SELECT` sur les tables pour lesquelles vous avez besoin de plans de requête. À l&apos;aide des résultats de l&apos;étape précédente, mettez à jour les instructions avant de les exécuter :
+
+* Répétez les lignes `GRANT USAGE` et `GRANT SELECT` pour chaque schéma, en remplaçant `public` par le nom du schéma.
+* Répétez la ligne `ALTER DEFAULT PRIVILEGES` pour chaque paire de schéma et de propriétaire, en remplaçant `public` et `YOUR_TABLE_OWNER` par ces valeurs.
+
+```sql
+GRANT USAGE ON SCHEMA public TO otel_explain_owner;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+
+-- Covers tables created later by your application. Replace <TABLE_OWNER> with
+-- the owner from the previous step. Add one line per owner.
+ALTER DEFAULT PRIVILEGES FOR ROLE <TABLE_OWNER> IN SCHEMA public GRANT SELECT ON TABLES TO otel_explain_owner;
+
+-- Only if you also need plans for write or row-locking statements
+-- (UPDATE/INSERT/DELETE/FOR UPDATE). This is safe: the function only runs EXPLAIN
+-- (never the statement itself) and runs read-only, so it allows no actual writes.
+-- GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO otel_explain_owner;
+```
+
+Comme le propriétaire n’est pas un super-utilisateur, un collecteur compromis ne peut pas utiliser la fonction pour lire les hacher de mots de passe, lire les fichiers du serveur, ou exécuter des commandes du système d’exploitation. Toutes ces actions échouent avec `permission denied`. `REVOKE ... FROM PUBLIC` garantit que seul l’utilisateur du monitoring peut appeler la fonction.
+
+### Mécanismes de collecte du plan d’exécution [#mechanics]
+
+* **Limitation de débit :** `top_query_collection.max_explain_each_interval` (par défaut `1000`) limite le nombre d’appels `EXPLAIN` par scrape.
+* **Mise en cache :** `query_plan_cache_size` / `query_plan_cache_ttl` (par défaut `1000` entrées/ `1h`) met en cache un plan une fois obtenu, indexé par l&apos;ID de requête.
+
+## Documentation associée [#related]
+
+<DocTiles>
+<DocTile title="Instrumentation dans les environnements auto-hébergés" path="/docs/opentelemetry/db360/postgresql/hosted">
+Découvrez comment configurer le monitoring PostgreSQL dans des environnements auto-hébergés avec New Relic.
+</DocTile>
+
+<DocTile title="Référence des métriques" path="/docs/opentelemetry/db360/postgresql/metrics-reference">
+Découvrez les métriques disponibles collectées par le collecteur NRDOT.
+</DocTile>
+
+<DocTile title="Guide de dépannage" path="/docs/opentelemetry/db360/postgresql/troubleshooting">
+Apprenez à résoudre les problèmes courants liés au monitoring PostgreSQL.
+</DocTile>
+</DocTiles>
