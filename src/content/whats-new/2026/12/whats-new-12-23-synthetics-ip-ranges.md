@@ -13,23 +13,23 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
 
 ## What action is required?
 
-<table>
+<table style="border-collapse: collapse; width: 100%;">
   <thead>
     <tr>
-      <th>Your Situation</th>
-      <th>Action Required</th>
+      <th style="width: 35%; text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Your Situation</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Action Required</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td><strong>If you do not use IP allowlists</strong> for New Relic Synthetics.</td>
-      <td>No action required.</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);"><strong>If you do not use IP allowlists</strong> for New Relic Synthetics.</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">No action required.</td>
     </tr>
     <tr>
-      <td><strong>If you use IP allowlists</strong> for New Relic Synthetics traffic.</td>
-      <td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);"><strong>If you use IP allowlists</strong> for New Relic Synthetics traffic.</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">
         <strong>Action Required:</strong>
-        <ul>
+        <ul style="margin: 8px 0 0;">
           <li>Please review your allowlist and add the new IP ranges listed in the table below <strong>before the deadline March 22, 2027</strong></li>
           <li>Please remove the decommissioned IP ranges <strong>after March 22, 2027</strong> but <strong>before the deadline June 22, 2027.</strong> We’ll be discontinuing the decommissioned IP ranges on <strong>June 22, 2027.</strong></li>
         </ul>
@@ -42,83 +42,83 @@ We will be migrating the IP address range for New Relic Synthetic monitors deplo
 
 **IP Ranges to Add by March 22, 2027:**
 
-<table>
+<table style="border-collapse: collapse; width: 100%;">
   <thead>
     <tr>
-      <th>Region Name</th>
-      <th>Region Location</th>
-      <th>New CIDR Block Range</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Name</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Location</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">New CIDR Block Range</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td>us-east-1</td>
-      <td>Washington, DC, USA</td>
-      <td>152.38.136.0/24 <br> 152.38.137.0/24 <br> 152.38.138.0/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Washington, DC, USA</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.136.0/24 <br> 152.38.137.0/24 <br> 152.38.138.0/26</td>
     </tr>
     <tr>
-      <td>us-east-2</td>
-      <td>Columbus, OH, USA</td>
-      <td>152.38.129.192/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-2</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Columbus, OH, USA</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.129.192/26</td>
     </tr>
     <tr>
-      <td>us-west-1</td>
-      <td>San Francisco, CA, USA</td>
-      <td>152.38.130.192/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-west-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">San Francisco, CA, USA</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.130.192/26</td>
     </tr>
     <tr>
-      <td>us-west-2</td>
-      <td>Portland, OR, USA</td>
-      <td>152.38.131.192/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-west-2</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Portland, OR, USA</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">152.38.131.192/26</td>
     </tr>
     <tr>
-      <td>ap-southeast-2</td>
-      <td>Sydney, Australia</td>
-      <td>64.251.193.64/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">ap-southeast-2</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Sydney, Australia</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">64.251.193.64/26</td>
     </tr>
     <tr>
-      <td>ap-northeast-1</td>
-      <td>Tokyo, JP</td>
-      <td>64.251.204.128/25 <br> 64.251.194.96/27</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">ap-northeast-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Tokyo, JP</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">64.251.204.128/25 <br> 64.251.194.96/27</td>
     </tr>
     <tr>
-      <td>eu-central-1</td>
-      <td>Frankfurt, Germany</td>
-      <td>212.32.5.192/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">eu-central-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Frankfurt, Germany</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">212.32.5.192/26</td>
     </tr>
     <tr>
-      <td>eu-west-1</td>
-      <td>Dublin, Ireland</td>
-      <td>212.32.6.192/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">eu-west-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Dublin, Ireland</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">212.32.6.192/26</td>
     </tr>
     <tr>
-      <td>eu-west-2</td>
-      <td>London, England, UK</td>
-      <td>212.32.3.128/27</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">eu-west-2</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">London, England, UK</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">212.32.3.128/27</td>
     </tr>
     <tr>
-      <td>ap-east-1</td>
-      <td>Hong Kong, HK</td>
-      <td>3.45.3.128/27 <br> 3.45.3.64/26</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">ap-east-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Hong Kong, HK</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">3.45.3.128/27 <br> 3.45.3.64/26</td>
     </tr>
   </tbody>
 </table>
 
 **IP Ranges to Remove after March 22, 2027 by June 22, 2027:**
 
-<table>
+<table style="border-collapse: collapse; width: 100%;">
   <thead>
     <tr>
-      <th>Region Name</th>
-      <th>Region Location</th>
-      <th>CIDR Block Range</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Name</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">Region Location</th>
+      <th style="text-align: left; vertical-align: bottom; padding: 8px 12px; border-bottom: 2px solid rgba(128, 128, 128, 0.5);">CIDR Block Range</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td>us-east-1</td>
-      <td>Washington, DC, USA</td>
-      <td>44.202.178.0/24 <br> 44.202.180.0/23 <br> 44.210.68.0/24 <br> 44.210.110.0/25</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">us-east-1</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">Washington, DC, USA</td>
+      <td style="text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid rgba(128, 128, 128, 0.3);">44.202.178.0/24 <br> 44.202.180.0/23 <br> 44.210.68.0/24 <br> 44.210.110.0/25</td>
     </tr>
   </tbody>
 </table>
