@@ -1,6 +1,8 @@
 const path = require('path');
 const {
   mdxToCleanMarkdown,
+  installConfigToMarkdown,
+  installPath,
   parseMarkdown,
   categorizePages,
   generateLlmsTxt,
@@ -64,6 +66,34 @@ exports.onPostBuild = async ({ graphql, store, reporter }) => {
             }
           }
         }
+        allInstallConfig {
+          nodes {
+            agentName
+            title
+            metaDescription
+            appInfo { optionType label placeholder options { value displayName } }
+            intro { mdx { mdxAST } }
+            whatsNext { mdx { mdxAST } }
+            agentConfigFile { internal { content } }
+            steps {
+              filePath
+              mdx {
+              mdxAST
+              frontmatter { componentType headingText descriptionText optionType fileName inputOptions { name label codeLine defaultValue toolTip } }
+            }
+              overrides {
+                filePath
+                skip
+                isConditionalStep
+                selectedOptions { optionType options { value } }
+                mdx {
+              mdxAST
+              frontmatter { componentType headingText descriptionText optionType fileName inputOptions { name label codeLine defaultValue toolTip } }
+            }
+              }
+            }
+          }
+        }
         whatsNew: allMarkdownRemark(
           filter: {
             fileAbsolutePath: { regex: "/src/content/whats-new/.*\\\\.md$/" }
@@ -108,7 +138,7 @@ exports.onPostBuild = async ({ graphql, store, reporter }) => {
       // field (`markdownAST`) that doesn't actually exist in this schema.
       throw new Error(`GraphQL query failed: ${errors.map((e) => e.message).join('; ')}`);
     }
-    const { site, allMdx, whatsNew, eol } = data;
+    const { site, allMdx, whatsNew, eol, allInstallConfig } = data;
     const siteUrl = site.siteMetadata.siteUrl || 'https://docs.newrelic.com';
 
     // Mdx nodes already carry a parsed AST (mdxAST); MarkdownRemark nodes
@@ -178,6 +208,31 @@ ${cleanMarkdown}`;
 
     reporter.info(`\tGenerated ${successCount} markdown files (${errorCount} errors)`);
 
+    // Interactive /install/<agent> pages: one flattened .md each, listed in
+    // llms.txt under "Install guides" (see installConfigToMarkdown).
+    const installGuides = [];
+    for (const config of allInstallConfig.nodes) {
+      // src/install/demo is a sample for contributors, not an install guide
+      if (config.agentName === 'demo') continue;
+      try {
+        writeTextFile(
+          path.join(publicDir, `${installPath(config.agentName)}.md`),
+          installConfigToMarkdown(config, siteUrl)
+        );
+        installGuides.push({
+          title: config.title,
+          agentName: config.agentName,
+        });
+      } catch (error) {
+        reporter.warn(
+          `\tFailed install guide ${config.agentName}: ${error.message}`
+        );
+      }
+    }
+    reporter.info(
+      `\tGenerated ${installGuides.length} install guide markdown files`
+    );
+
     // Release notes and What's New get their own nested llms.txt hubs
     // instead of being enumerated in the root index (see buildReleaseNotesHubs/
     // buildWhatsNewHubs in lib/helpers.js) - together they were ~59% of the
@@ -197,10 +252,21 @@ ${cleanMarkdown}`;
     const categorizedPages = categorizePages(processedPages);
 
     // Generate llms.txt index
-    const llmsTxtContent = generateLlmsTxt(categorizedPages, siteUrl, {
-      'Release notes': { url: releaseNotesHubs.indexUrl, count: releaseNotesHubs.count },
-      "What's new?": { url: whatsNewHubs.indexUrl, count: whatsNewHubs.count },
-    });
+    const llmsTxtContent = generateLlmsTxt(
+      categorizedPages,
+      siteUrl,
+      {
+        'Release notes': {
+          url: releaseNotesHubs.indexUrl,
+          count: releaseNotesHubs.count,
+        },
+        "What's new?": {
+          url: whatsNewHubs.indexUrl,
+          count: whatsNewHubs.count,
+        },
+      },
+      installGuides
+    );
     const llmsTxtPath = path.join(publicDir, 'llms.txt');
     writeTextFile(llmsTxtPath, llmsTxtContent);
 

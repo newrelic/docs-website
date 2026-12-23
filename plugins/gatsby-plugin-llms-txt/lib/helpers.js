@@ -8,6 +8,13 @@ const remarkParse = require('remark-parse');
 const stringify = require('remark-stringify');
 const yaml = require('js-yaml');
 const { findAttribute } = require('../../../codemods/utils/mdxast');
+// For the MDX next.8 parser's stray code fences; Gatsby 5 deletes this plugin, so it's optional.
+let fixFencedCodeBlocks = () => {};
+try {
+  fixFencedCodeBlocks = require('../../gatsby-remark-mdx-v2-fenced-code-blocks');
+} catch (e) {
+  // not installed: nothing to fix
+}
 // InlinePopover's visible text (`inlineText`) is resolved from this JSON by
 // its `type` prop at React render time - it's never a plain MDX attribute,
 // so it has to be looked up the same way here (English only, matching this
@@ -693,25 +700,41 @@ const transformNode = (node, headingCtx) => {
 /**
  * Converts MDX AST to clean markdown by removing JSX and simplifying components
  */
-const mdxToCleanMarkdown = (mdxAST) => {
+// minDepth (optional): push the fragment's headings down so the shallowest
+// lands at this depth - used when the output is spliced under a heading of
+// our own (install-page steps), not for whole docs pages.
+const mdxToCleanMarkdown = (mdxAST, minDepth) => {
   // Clone the AST to avoid mutating the original
   const ast = JSON.parse(JSON.stringify(mdxAST));
+  // mdxAST is the raw parse: the page gets this fix as a gatsbyRemarkPlugin.
+  fixFencedCodeBlocks({ markdownAST: ast });
+  if (minDepth) {
+    const shallowest = shallowestHeadingDepth(ast.children);
+    if (shallowest < minDepth)
+      shiftHeadings(ast.children, minDepth - shallowest);
+  }
 
-  // Remove import and export statements
-  remove(ast, { type: 'import' });
-  remove(ast, { type: 'export' });
-  remove(ast, { type: 'mdxjsEsm' });
+  // Remove import and export statements. cascade: false, or remove() leaves
+  // an ESM-only root (an empty body + gatsby-plugin-mdx's `_frontmatter`
+  // export) untouched.
+  remove(ast, { cascade: false }, ['import', 'export', 'mdxjsEsm']);
 
   // Page title (frontmatter, not a literal node here) is the implicit H1,
   // so the first real content heading is conventionally H2 - a <Tabs> with
   // nothing above it defaults to that same starting depth.
-  transformNode(ast, { depth: 1 });
+  transformNode(ast, { depth: minDepth ? minDepth - 1 : 1 });
 
   // Convert relative links/images to absolute. This only mutates fields in
   // place (never array length), so it's safe under plain unist-util-visit,
   // unlike the component-replacement pass above.
   visit(ast, (node) => {
-    if (node.type === 'link' && node.url && node.url.startsWith('/docs/')) {
+    // any root-relative link (/docs, /install, /attribute-dictionary...),
+    // not a protocol-relative //host one
+    if (
+      node.type === 'link' &&
+      node.url?.startsWith('/') &&
+      !node.url.startsWith('//')
+    ) {
       node.url = `https://docs.newrelic.com${node.url}`;
     }
     if (node.type === 'image' && node.url && node.url.startsWith('/')) {
@@ -1031,11 +1054,27 @@ const buildWhatsNewHubs = (pages, siteUrl) => {
  * nested hub - when present, that category renders one link to the hub
  * instead of enumerating every page in it.
  */
-const generateLlmsTxt = (categorizedPages, siteUrl, hubIndexes = {}) => {
+const generateLlmsTxt = (
+  categorizedPages,
+  siteUrl,
+  hubIndexes = {},
+  installGuides = []
+) => {
   let content = '# New Relic Documentation\n\n';
   content += '> Documentation for New Relic\'s observability platform.\n\n';
   content += 'This file provides clean markdown versions of all documentation pages for AI tools and LLM-powered assistants.\n\n';
   content += `Last updated: ${new Date().toISOString().split('T')[0]}\n\n`;
+
+  // First, so an agent that truncates this (~475 KB) file still finds them.
+  if (installGuides.length) {
+    content += '## Install guides\n\n';
+    [...installGuides]
+      .sort((a, b) => a.title.localeCompare(b.title))
+      .forEach(({ title, agentName }) => {
+        content += `- [${title}](${siteUrl}${installPath(agentName)}.md)\n`;
+      });
+    content += '\n';
+  }
 
   Object.entries(categorizedPages).forEach(([category, pages]) => {
     content += `## ${category}\n\n`;
@@ -1057,6 +1096,240 @@ const generateLlmsTxt = (categorizedPages, siteUrl, hubIndexes = {}) => {
   return content;
 };
 
+// ---------------------------------------------------------------------------
+// Interactive install pages (src/install/<agent>, served at /install/<agent>)
+//
+// These pages aren't Mdx docs pages: a YAML config (InstallConfig node) lists
+// question steps and content steps, and per-step `overrides` decide which
+// ones show for the visitor's dropdown answers. An agent can't click
+// dropdowns, so flatten every branch into one markdown file, each labelled
+// with when it applies. Mirrors renderStep() in
+// src/pages/install/{installConfig.agentName}.js: an override matches when
+// EVERY selectedOptions entry matches (AND across optionTypes, OR across the
+// values within one); a conditional step renders only when one matches, a
+// non-conditional override replaces the step's own content when it matches.
+// ---------------------------------------------------------------------------
+
+// Gatsby's file-system route ({installConfig.agentName}.js) slugifies the
+// agentName, so agentName "F5" is served at /install/f5.
+const installPath = (agentName) => `/install/${agentName.toLowerCase()}`;
+
+// optionType -> { question, values: { value: displayName } }. The question
+// is the heading of the step that asks it (appInfoConfigOption), else the
+// dropdown placeholder (what appInfoConfig shows), else the raw optionType.
+const optionLabels = (config) => {
+  const asked = {};
+  let allAsked; // heading of an appInfoConfig step (renders every dropdown)
+  (config.steps || []).forEach(({ mdx }) => {
+    const fm = mdx?.frontmatter;
+    if (
+      fm?.componentType === 'appInfoConfigOption' &&
+      fm.optionType &&
+      fm.headingText
+    ) {
+      asked[fm.optionType] = asked[fm.optionType] || fm.headingText;
+    }
+    if (fm?.componentType === 'appInfoConfig' && fm.headingText)
+      allAsked = allAsked || fm.headingText;
+  });
+  const clean = (q) => q.replace(/:\s*$/, '');
+  const appInfo = config.appInfo || [];
+  const first = appInfo.map(({ optionType, label, placeholder }) =>
+    clean(asked[optionType] || label || placeholder || allAsked || optionType)
+  );
+  const placeholders = appInfo.map(({ placeholder }) =>
+    clean(placeholder || '')
+  );
+  const count = (list, q) => list.filter((x) => x === q).length;
+  const types = {};
+  appInfo.forEach(({ optionType, options }, i) => {
+    // Several dropdowns sharing one question text (e.g. a Linux and a
+    // Windows "Select the installation method") would make conditions
+    // ambiguous - fall back to the dropdown's own placeholder if that is
+    // unique, else tag the question with the dropdown's id.
+    let question = first[i];
+    if (count(first, question) > 1) {
+      question =
+        placeholders[i] && count(placeholders, placeholders[i]) === 1
+          ? placeholders[i]
+          : `${question} (${optionType})`;
+    }
+    types[optionType] = {
+      question,
+      values: Object.fromEntries(options.map((o) => [o.value, o.displayName])),
+    };
+  });
+  return types;
+};
+
+const describeCondition = (selectedOptions = [], labels) =>
+  selectedOptions
+    .map(({ optionType, options }) => {
+      const t = labels[optionType];
+      const offered = options.filter((o) => o.value in t.values);
+      const all = Object.keys(t.values);
+      if (
+        all.length > 1 &&
+        all.every((v) => offered.some((o) => o.value === v))
+      ) {
+        return `[${t.question}] is any answer`;
+      }
+      const vals = offered.map((o) => `"${t.values[o.value]}"`);
+      return `[${t.question}] is ${vals.join(' or ')}`;
+    })
+    .join(' AND ');
+
+const stepBody = (mdx, labels, agentConfigContent) => {
+  const fm = mdx.frontmatter || {};
+  let out = '';
+  if (fm.descriptionText) out += `${fm.descriptionText}\n\n`;
+  if (
+    fm.componentType === 'appInfoConfigOption' ||
+    fm.componentType === 'appInfoConfig'
+  ) {
+    const types = fm.optionType ? [fm.optionType] : Object.keys(labels);
+    types.forEach((type) => {
+      const t = labels[type];
+      if (!t) return;
+      out += `Answer [${t.question}] with one of:\n\n`;
+      Object.values(t.values).forEach((name) => {
+        out += `- ${name}\n`;
+      });
+      out += '\n';
+    });
+  }
+  if (mdx.mdxAST) out += `${mdxToCleanMarkdown(mdx.mdxAST, 3)}\n\n`;
+  if (fm.componentType === 'agentConfig') {
+    (fm.inputOptions || []).forEach((o) => {
+      out += `- **${o.label}** (\`${o.name}\`, default \`${o.defaultValue}\`)${
+        o.toolTip ? `: ${o.toolTip}` : ''
+      }\n`;
+    });
+    if (agentConfigContent) {
+      out += `\nExample config file${
+        fm.fileName ? ` (${fm.fileName})` : ''
+      }:\n\n\`\`\`\n${agentConfigContent}\n\`\`\`\n\n`;
+    }
+  }
+  return out;
+};
+
+// Every (condition, content) pair one YAML step can render as, in the same
+// precedence as renderStep(). condition '' = always shown.
+// An override whose condition names an answer no dropdown offers (an option
+// commented out of the YAML) can never match on the live page - drop it.
+const reachable = (o, labels) =>
+  o.selectedOptions.every(({ optionType, options }) =>
+    options.some(
+      (v) => labels[optionType] && v.value in labels[optionType].values
+    )
+  );
+
+const stepVariants = (step, labels) => {
+  const all = (step.overrides || []).filter((o) => o.selectedOptions);
+  const overrides = all.filter((o) => reachable(o, labels));
+  const when = (o) => describeCondition(o.selectedOptions, labels);
+  const variants = overrides
+    .filter((o) => !o.skip)
+    .map((o) =>
+      o.isConditionalStep
+        ? { condition: when(o), mdx: step.mdx, file: step.filePath }
+        : { condition: when(o), mdx: o.mdx, file: o.filePath }
+    );
+  // No conditional override => the step's own content shows whenever no
+  // override (skip ones included) matched.
+  // (`all`, not `overrides`: a step whose only conditional override is
+  // unreachable is never shown, not always shown.)
+  if (!all.some((o) => o.isConditionalStep)) {
+    variants.push({
+      condition: overrides.length ? noneMatch(overrides, labels) : '',
+      mdx: step.mdx,
+      file: step.filePath,
+    });
+  }
+  return variants.filter((v) => v.mdx);
+};
+
+// The negation of a step's overrides, spelled out - an agent reading the
+// .md can't tell which other sections were "this step's" overrides. When
+// they all test one question, name its remaining answers instead.
+const noneMatch = (overrides, labels) => {
+  const types = new Set(
+    overrides.flatMap((o) => o.selectedOptions.map((s) => s.optionType))
+  );
+  if (
+    types.size === 1 &&
+    overrides.every((o) => o.selectedOptions.length === 1)
+  ) {
+    const [type] = types;
+    const t = labels[type] || { question: type, values: {} };
+    const covered = new Set(
+      overrides.flatMap((o) => o.selectedOptions[0].options.map((v) => v.value))
+    );
+    const rest = Object.keys(t.values)
+      .filter((v) => !covered.has(v))
+      .map((v) => `"${t.values[v]}"`);
+    return rest.length
+      ? `[${t.question}] is ${rest.join(' or ')}, or is not answered`
+      : `[${t.question}] is not answered`;
+  }
+  const conds = overrides.map(
+    (o) => `(${describeCondition(o.selectedOptions, labels)})`
+  );
+  return `none of these match: ${conds.join('; ')}`;
+};
+
+const installConfigToMarkdown = (config, siteUrl) => {
+  const labels = optionLabels(config);
+  const cfg = config.agentConfigFile?.internal?.content;
+
+  // YAML authors often repeat the same fragment as consecutive steps, one
+  // per answer - merge adjacent same-file variants into one section with
+  // their conditions OR'd, instead of printing the body N times. Only
+  // adjacent ones: merging distant ones would reorder some branch's steps.
+  const sections = [];
+  (config.steps || [])
+    .flatMap((step) => stepVariants(step, labels))
+    .forEach((v) => {
+      const prev = sections[sections.length - 1];
+      if (prev && prev.file === v.file && prev.conditions[0] && v.condition) {
+        prev.conditions.push(v.condition);
+      } else {
+        sections.push({ ...v, conditions: [v.condition] });
+      }
+    });
+
+  let md = `# ${config.title}\n\n`;
+  if (config.metaDescription) md += `${config.metaDescription}\n\n`;
+  md +=
+    '> This is an interactive install guide, flattened for AI agents. On the web page the reader answers ' +
+    'questions (shown below as [Question]) and only the matching steps appear. Here every step is listed. ' +
+    'Follow a step only if its "Applies when" line matches your answers; steps without one always apply. ' +
+    'A question you were never asked counts as not answered.\n\n';
+  if (config.intro?.mdx?.mdxAST)
+    md += `${mdxToCleanMarkdown(config.intro.mdx.mdxAST, 2)}\n\n`;
+
+  sections.forEach((sec, i) => {
+    md += `## Step ${i + 1}: ${sec.mdx.frontmatter?.headingText || ''}\n\n`;
+    if (sec.conditions[0]) {
+      md += `**Applies when:** ${sec.conditions
+        .map((c) => (sec.conditions.length > 1 ? `(${c})` : c))
+        .join(' OR ')}\n\n`;
+    }
+    md += stepBody(sec.mdx, labels, cfg);
+  });
+
+  if (config.whatsNext?.mdx?.mdxAST) {
+    md += `## What's next\n\n${mdxToCleanMarkdown(
+      config.whatsNext.mdx.mdxAST,
+      3
+    )}\n`;
+  }
+  return `---\ntitle: ${config.title}\nsource: ${siteUrl}${installPath(
+    config.agentName
+  )}\n---\n\n${md.trim()}\n`;
+};
+
 // Shared write path for every text output this plugin produces (per-page
 // .md files, nested llms.txt hubs, the root llms.txt) - creates the
 // destination directory first since none of these paths necessarily exist
@@ -1071,6 +1344,8 @@ const writeTextFile = (filePath, content) => {
 
 module.exports = {
   mdxToCleanMarkdown,
+  installConfigToMarkdown,
+  installPath,
   parseMarkdown,
   categorizePages,
   categoryForSlug,

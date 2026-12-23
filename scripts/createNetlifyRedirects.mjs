@@ -69,6 +69,11 @@ for (const path of installYamlPaths) {
   const enRedirects = contents.redirects ?? [];
 
   enRedirects.forEach((from) => redirects.set(from, to));
+  // old docs URLs + .md -> the install guide's .md (llms.txt plugin), minus
+  // any trailing / or . (else `<url>/.md`, a path nobody requests)
+  enRedirects.forEach((from) =>
+    redirects.set(`${from.replace(/[/.]+$/, '')}.md`, `${to.toLowerCase()}.md`)
+  );
 
   for (const locale of LOCALES) {
     const localizedTo = `/${locale}${to}`;

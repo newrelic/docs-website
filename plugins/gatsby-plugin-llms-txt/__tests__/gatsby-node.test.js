@@ -10,6 +10,7 @@ const {
   buildReleaseNotesHubs,
   buildWhatsNewHubs,
   humanizeReleaseNotesSegment,
+  installConfigToMarkdown,
 } = require('../lib/helpers');
 
 // categorizePages/categoryForSlug read src/nav/generatedNav.yml, a
@@ -25,12 +26,18 @@ const {
 // generator a real build uses, so these tests keep exercising real nav
 // data (the same real category names/prefixes the plugin runs against in
 // production) rather than a hand-typed fixture that could drift from it.
+// Only remove it if we made it: a build running in the same tree needs its
+// own copy until onPostBuild.
+const GENERATED_NAV = path.join(process.cwd(), 'src/nav/generatedNav.yml');
+let createdNav = false;
+
 beforeAll(() => {
+  createdNav = !fs.existsSync(GENERATED_NAV);
   createSingleNav();
 });
 
 afterAll(() => {
-  fs.rmSync(path.join(process.cwd(), 'src/nav/generatedNav.yml'), { force: true });
+  if (createdNav) fs.rmSync(GENERATED_NAV, { force: true });
 });
 
 const CALLOUT = {
@@ -1433,4 +1440,196 @@ test('generateLlmsTxt links to a hub instead of enumerating its pages, regardles
   expect(content).not.toContain('/net-release-notes/b.md');
   // A category with no hub entry still enumerates its pages as before.
   expect(content).toContain('[License types](https://docs.newrelic.com/docs/licenses/license-types.md)');
+});
+
+test('drops the `_frontmatter` export even when it is all an empty body parses to', () => {
+  // gatsby-plugin-mdx 3 appends `export const _frontmatter = {...}` to every
+  // body. When it was the root's only child, remove()'s default cascade
+  // left it in place and it was printed as text.
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'export',
+        value: 'export const _frontmatter = {"headingText":"Install"}',
+      },
+    ],
+  });
+
+  expect(markdown).not.toContain('_frontmatter');
+});
+
+test('splits a code block that swallowed its closing fence, like the page does', () => {
+  // The next.8 parser keeps a fence indented inside JSX (a Collapser, say)
+  // in the code value, along with whatever follows it. Unfixed, this
+  // printed as a ```` block with a literal ``` line inside.
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      {
+        type: 'code',
+        lang: 'sh',
+        value: 'pip install newrelic\n```\n\nWe recommend pip.',
+      },
+    ],
+  });
+
+  expect(markdown).toBe(
+    '```sh\npip install newrelic\n```\n\nWe recommend pip.\n'
+  );
+});
+
+test('makes every root-relative link absolute, not only /docs/ ones', () => {
+  const link = (url) => ({
+    type: 'paragraph',
+    children: [{ type: 'link', url, children: [{ type: 'text', value: 'x' }] }],
+  });
+  const markdown = mdxToCleanMarkdown({
+    type: 'root',
+    children: [
+      link('/install/java'),
+      link('/attribute-dictionary/?event=Span'),
+      link('//www.apache.org/licenses/'),
+    ],
+  });
+
+  expect(markdown).toContain('(https://docs.newrelic.com/install/java)');
+  expect(markdown).toContain(
+    '(https://docs.newrelic.com/attribute-dictionary/?event=Span)'
+  );
+  // protocol-relative: another host, left alone
+  expect(markdown).toContain('(//www.apache.org/licenses/)');
+});
+
+test('installConfigToMarkdown flattens every install-page branch with its condition', () => {
+  const para = (text) => ({
+    type: 'root',
+    children: [
+      { type: 'paragraph', children: [{ type: 'text', value: text }] },
+    ],
+  });
+  const frag = (headingText, text, extra = {}) => ({
+    frontmatter: { headingText, componentType: 'default', ...extra },
+    mdxAST: para(text),
+  });
+  const when = (optionType, ...values) => ({
+    optionType,
+    options: values.map((value) => ({ value })),
+  });
+  const config = {
+    agentName: 'F5',
+    title: 'Install F5',
+    appInfo: [
+      {
+        optionType: 'os',
+        label: '',
+        placeholder: 'Make a selection:',
+        options: [
+          { value: 'linux', displayName: 'Linux' },
+          { value: 'win', displayName: 'Windows' },
+        ],
+      },
+    ],
+    steps: [
+      {
+        filePath: 'ask-os',
+        mdx: {
+          frontmatter: {
+            headingText: 'Which OS?',
+            componentType: 'appInfoConfigOption',
+            optionType: 'os',
+          },
+        },
+      },
+      // conditional step, shown for any answer
+      {
+        filePath: 'dl',
+        mdx: frag('Download', 'download body'),
+        overrides: [
+          {
+            isConditionalStep: true,
+            selectedOptions: [when('os', 'linux', 'win')],
+          },
+        ],
+      },
+      // same fragment repeated per answer -> one merged section
+      {
+        filePath: 'cfg',
+        mdx: frag('Configure', 'cfg body'),
+        overrides: [
+          { isConditionalStep: true, selectedOptions: [when('os', 'linux')] },
+        ],
+      },
+      {
+        filePath: 'cfg',
+        mdx: frag('Configure', 'cfg body'),
+        overrides: [
+          { isConditionalStep: true, selectedOptions: [when('os', 'win')] },
+        ],
+      },
+      // non-conditional override replaces content; the default is the fallback
+      {
+        filePath: 'run',
+        mdx: frag('Run', 'default run'),
+        overrides: [
+          {
+            filePath: 'run-win',
+            mdx: frag('Run on Windows', 'win run'),
+            selectedOptions: [when('os', 'win')],
+          },
+        ],
+      },
+    ],
+  };
+
+  const md = installConfigToMarkdown(config, 'https://docs.newrelic.com');
+
+  expect(md).toContain('source: https://docs.newrelic.com/install/f5\n');
+  expect(md).toContain('Answer [Which OS?] with one of:\n\n- Linux\n- Windows');
+  expect(md).toMatch(
+    /## Step 2: Download\n\n\*\*Applies when:\*\* \[Which OS\?\] is any answer/
+  );
+  expect(md.match(/cfg body/g)).toHaveLength(1);
+  expect(md).toContain(
+    '**Applies when:** ([Which OS?] is "Linux") OR ([Which OS?] is "Windows")'
+  );
+  expect(md).toMatch(
+    /## Step 4: Run on Windows\n\n\*\*Applies when:\*\* \[Which OS\?\] is "Windows"/
+  );
+  expect(md).toContain(
+    '## Step 5: Run\n\n**Applies when:** [Which OS?] is "Linux", or is not answered'
+  );
+  expect(
+    generateLlmsTxt({}, 'https://docs.newrelic.com', {}, [
+      { title: 'Install F5', agentName: 'F5' },
+    ])
+  ).toContain(
+    '## Install guides\n\n- [Install F5](https://docs.newrelic.com/install/f5.md)'
+  );
+});
+
+test('generateLlmsTxt lists install guides first, sorted by title', () => {
+  const content = generateLlmsTxt(
+    {
+      Licenses: [
+        { slug: '/docs/licenses/license-types', title: 'License types' },
+      ],
+    },
+    'https://docs.newrelic.com',
+    {},
+    [
+      { title: 'Install the Python agent', agentName: 'python' },
+      { title: 'Install the .NET agent', agentName: 'dotnet' },
+    ]
+  );
+
+  expect(content.match(/^## .*$/gm)).toEqual([
+    '## Install guides',
+    '## Licenses',
+  ]);
+  expect(content).toContain(
+    '## Install guides\n\n' +
+      '- [Install the .NET agent](https://docs.newrelic.com/install/dotnet.md)\n' +
+      '- [Install the Python agent](https://docs.newrelic.com/install/python.md)\n'
+  );
 });
