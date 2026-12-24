@@ -1,35 +1,310 @@
 ---
 title: Monitorer le processus de collecte de données
 metaDescription: Monitoring data collection process for SAP systems.
-freshnessValidatedDate: never
+freshnessValidatedDate: '2026-12-10T00:00:00.000Z'
 translationType: machine
 ---
 
 Ce guide vous montre comment monitorer le processus de collecte de données pour New Relic Monitoring for SAP Solutions. Vous pouvez utiliser plusieurs méthodes pour vérifier que la collecte de données fonctionne correctement.
 
-## Prérequis
+## Prérequis [#prerequisites]
 
 * Accès à <DNT>**SAP system**</DNT> avec les permissions de transaction appropriées
 * <DNT>**New Relic Monitoring for SAP Solutions**</DNT> installé et configuré
 
-## État d&apos;exécution et logde transmission
+## Tables et vues de suivi de collecte [#collection-tracking-tables]
 
-Ouvrez le <DNT>**Data Provider Registry**</DNT> (transaction `/NEWR/REGISTRY`) pour vérifier l’état d’exécution et les détails de transmission pour chaque fournisseur de données. Cliquez sur <DNT>**RuntimeStatus**</DNT> pour afficher la dernière heure d’exécution et l’état actuel. Cliquez sur <DNT>**Transmission Log**</DNT> pour afficher l’heure de transmission, le code de réponse HTTP, et l’état de transmission pour chaque enregistrement envoyé à New Relic.
+Le Collection Manager suit chaque fenêtre de collecte via les tables et vues suivantes :
 
-## Vérifier l&apos;état du travail et le spool
+<table>
+<thead>
+<tr>
+<th>
+<DNT>Object</DNT>
+</th>
 
-1. Utilisez la transaction `SM37` pour vérifier l’état des tâches planifiées. Saisissez `/NEWR/*` dans le champ <DNT>**ABAP Program Name**</DNT> et cliquez sur <DNT>**Execute**</DNT>.
-2. Examiner la durée d&apos;exécution. Un temps d&apos;exécution anormalement long indique un problème potentiel.
-3. Vérifiez les tâches qui se chevauchent et ajustez la planification si nécessaire.
-4. Ouvrez le spool du job à partir des détails du job. Le spool affiche l’horodatage de collecte, l’état de transmission, et le résultat pour chaque fournisseur de données.
-5. Utilisez le numéro de job pour corréler les entrées de spool avec le log de transmission dans le <DNT>**Data Provider Registry**</DNT>.
+<th>
+But
+</th>
+</tr>
+</thead>
 
-## Vérifier log d&apos;application
+<tbody>
+<tr>
+<td>
+<DNT>`/NEWR/DC_INTRVAL`</DNT>
+</td>
 
-Les processus de collecte de données sont enregistrés dans le log d&apos;application (transaction `SLG1`). Requête avec le <DNT>**Application Log Object**</DNT> `/NEWR/DP`.
+<td>
+Une ligne par fournisseur de données, CALLID et fenêtre de collecte, avec le statut et le nombre de tentatives
+</td>
+</tr>
 
-Pour les fournisseurs de données asynchrones (ceux avec le suffixe `_COMPLETE`), le spool de travaux n’inclut pas leurs enregistrements. Vérifiez le log d&apos;application en utilisant la sous-catégorie <DNT>**`/NEWR/DP_AGENT`**</DNT> pour afficher leurs détails de collecte, et de transmission.
+<tr>
+<td>
+<DNT>`/NEWR/DC_RUNLOGS`</DNT>
+</td>
 
-## dashboard monitoring de la collecte de données SAP
+<td>
+Une ligne par exécution d&apos;une fenêtre : tâche, temps de collecte et de transmission, nombre d&apos;enregistrements, taille, code HTTP, identifiants de réponse New Relic, et message
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`/NEWR/DC_STATLOG`</DNT>
+</td>
+
+<td>
+Chaque changement de statut de chaque fenêtre, avec horodatage
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`/NEWR/DC_PAYLOAD`</DNT>
+</td>
+
+<td>
+Charges conservées pour retransmission, ou sauvegardées sur demande pour le dépannage (à l’aide de <DNT>**Save API Payload**</DNT>)
+</td>
+</tr>
+
+<tr>
+<td>
+Vue CDS <DNT>`/NEWR/I_DCJOBLOG`</DNT> (vue SQL <DNT>`/NEWR/DCJOBLOG`</DNT>)
+</td>
+
+<td>
+Log de tâche consolidé, une entrée par exécution d’une fenêtre — envoie à New Relic en tant que <DNT>`NR_COLLMGR_JOB_LOG`</DNT>
+</td>
+</tr>
+
+<tr>
+<td>
+Vue CDS <DNT>`/NEWR/I_DCSTATUSMISMATCH`</DNT> (vue SQL <DNT>`/NEWR/DCSTATMM`</DNT>)
+</td>
+
+<td>
+Windows dont le statut diffère entre la table des intervalles et le log d&apos;exécution ou le log de statut — envoie à New Relic en tant que <DNT>`NR_COLLMGR_STATUS_MISMATCH_LOG`</DNT>
+</td>
+</tr>
+</tbody>
+</table>
+
+Le Data Provider Registry (transaction <DNT>`/NEWR/REGISTRY`</DNT>) affiche le log d’exécution et le log de statut pour chaque fournisseur de données. Utilisez-les pour voir quand chaque fenêtre a été collectée et envoyée.
+
+## Cycle de vie du statut de la fenêtre de collecte [#collection-window-status-lifecycle]
+
+Chaque fenêtre passe par des statuts définis. Une fenêtre commence à <DNT>`YTBP`</DNT> (à traiter) et se termine par l’un des quatre états finaux :
+
+<table>
+<thead>
+<tr>
+<th>
+<DNT>Status</DNT>
+</th>
+
+<th>
+Signification
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+<DNT>`TRSS`</DNT>
+</td>
+
+<td>
+Transmis avec succès
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`NODA`</DNT>
+</td>
+
+<td>
+Aucune donnée collectée
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`OLDR`</DNT>
+</td>
+
+<td>
+La fenêtre est plus ancienne que la limite d&apos;ingestion de New Relic (aucune nouvelle tentative)
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`ABRT`</DNT>
+</td>
+
+<td>
+Limite de tentatives atteinte
+</td>
+</tr>
+</tbody>
+</table>
+
+## Vérifier l&apos;état du travail et le spool [#check-job-status-and-spool]
+
+Utilisez l&apos;option de menu <DNT>**Schedule Jobs for Data Collection**</DNT> sous le dossier <DNT>**Post Installation**</DNT>, et cliquez sur <DNT>**Last Status**</DNT> de la tâche. Sinon, exécutez la transaction <DNT>`SM37`</DNT> avec <DNT>`/NEWR/*`</DNT> dans le champ du nom de programme ABAP.
+
+1. Examiner la durée d&apos;exécution. Un temps d&apos;exécution anormalement long indique un problème potentiel.
+2. Vérifiez les tâches qui se chevauchent et ajustez la planification si nécessaire.
+3. Ouvrez le spool du job à partir des détails du job. Le spool affiche l’horodatage de collecte, l’état de transmission, et le résultat pour chaque fournisseur de données.
+4. Utilisez le numéro de la tâche pour corréler les entrées de spool avec le log d&apos;exécution dans le <DNT>**Data Provider Registry**</DNT>.
+
+## Vérifier log d&apos;application [#check-application-log]
+
+Les processus de collecte de données sont enregistrés dans le log d’application (transaction <DNT>`SLG1`</DNT>). Requête avec le <DNT>**Application Log Object**</DNT> <DNT>`/NEWR/DP`</DNT>.
+
+Pour les fournisseurs de données asynchrones, vérifiez le log d’application en utilisant la sous-catégorie <DNT>`/NEWR/DP_AGENT`</DNT> pour voir leurs détails de collecte et de transmission.
+
+## Auto-monitoring dans New Relic [#self-monitoring]
+
+Le fournisseur de données <DNT>`NR_COLLMGR_SM`</DNT> envoie les logs de Collection Manager à New Relic en tant qu&apos;événements. Configurez ce fournisseur de données uniquement pour le système de monitoring central sous le groupe de monitoring <DNT>`SELF_MON`</DNT>.
+
+Cinq événements sont envoyés :
+
+<table>
+<thead>
+<tr>
+<th>
+<DNT>Event name</DNT>
+</th>
+
+<th>
+Ce qu&apos;il contient
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+<DNT>`NR_COLLMGR_JOB_LOG`</DNT>
+</td>
+
+<td>
+Log d’exécution par fenêtre : temps, nombre d’enregistrements, code HTTP, nombre de tentatives, statut et message
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`NR_COLLMGR_ABRT_LOG`</DNT>
+</td>
+
+<td>
+Fenêtres annulées (statut <DNT>`ABRT`</DNT>) avec le fournisseur de données, le CALLID, la fenêtre, et le statut
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`NR_COLLMGR_UPDE_LOG`</DNT>
+</td>
+
+<td>
+Erreurs lorsque le Collection Manager a mis à jour ses propres tables
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`NR_COLLMGR_STATUS_MISMATCH_LOG`</DNT>
+</td>
+
+<td>
+Windows dont le statut diffère entre les tables
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`NR_COLLMGR_STATUSFLOW_LOG`</DNT>
+</td>
+
+<td>
+Anomalies de flux de statut trouvées par <DNT>`/NEWR/DC_STATUS_FLOW_CHECK`</DNT>
+</td>
+</tr>
+</tbody>
+</table>
+
+Le fournisseur de données est livré avec cinq CALLIDs — un pour chaque log. Désactivez tous les CALLID pour les logs dont vous n’avez pas besoin. La période de collecte est de 5 minutes et lit les données localement sur le système de monitoring central (aucune destination RFC requise).
+
+## Outils de dépannage [#troubleshooting-tools]
+
+Quatre outils sont disponibles pour diagnostiquer les problèmes de collecte :
+
+<table>
+<thead>
+<tr>
+<th>
+<DNT>Tool</DNT>
+</th>
+
+<th>
+But
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+<DNT>`/NEWR/CM_STATUS_MISMATCH`</DNT>
+</td>
+
+<td>
+Liste les fenêtres dont le statut diffère entre les tables des intervalles, de log d&apos;exécution, et de log de statut
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`/NEWR/DC_STATUS_FLOW_CHECK`</DNT>
+</td>
+
+<td>
+Vérifie le flux de statut des fenêtres de collecte, et signale toute transition non autorisée
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`/NEWR/API_PAYLOAD_V2`</DNT> (transaction <DNT>`/NEWR/VIEW_NRPAYLOAD`</DNT>)
+</td>
+
+<td>
+Affiche les charges sauvegardées sous forme de JSON formaté et les télécharge sur un poste de travail
+</td>
+</tr>
+
+<tr>
+<td>
+<DNT>`/NEWR/REL_STALL_RES`</DNT>
+</td>
+
+<td>
+Sortie des ressources bloquées pour les fenêtres coincées en raison de l’épuisement des processus de travail
+</td>
+</tr>
+</tbody>
+</table>
+
+Accédez à ces outils depuis la section <DNT>**Expert Mode**</DNT> du menu <DNT>`/N/NEWR/INSTALL`</DNT>, ou utilisez directement les codes de transaction.
+
+## dashboard monitoring de la collecte de données SAP [#sap-data-collection-monitoring-dashboard]
 
 Les métriques de collecte de données sont également envoyées à New Relic pour l’auto-monitoring. Utilisez le dashboard <DNT>**SAP Data Collection Monitoring**</DNT> prêt à l’emploi pour monitorer les processus de collecte de données pour chaque fournisseur de données. Pour les instructions d’installation, consultez [Installer les composants de monitoring](/docs/sap-solutions/abap-edition/install-and-configure/install-out-of-the-box).
