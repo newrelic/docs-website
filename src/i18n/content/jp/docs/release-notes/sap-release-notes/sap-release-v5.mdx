@@ -1,0 +1,530 @@
+---
+subject: SAP monitoring
+releaseDate: '2026-11-23'
+title: バージョン5.0リリース
+translationType: machine
+---
+
+## このバージョンの新機能は何ですか？
+
+バージョン5.0はデータ収集エンジンを再構築し、インストレーションを簡素化し、SAP Cloud ALM、SAP BTP、およびABAPシステム用の新しいデータプロバイダーを追加します。
+
+### 再設計されたCollection Manager \[コレクションマネージャー]
+
+Collection Manager \[コレクションマネージャー]は、新しいプログラム`/NEWR/DATA_COLLECTION_MANAGER`（トランザクション`/NEWR/DATA_COLLMGR`）で再構築されています。これは`/NEWR/ABAP_COLLECTION_MANAGERN`および`/NEWR/ONE_COLLECTION`ラッパーに代わるものであり、単一のプログラムに統合されています。
+
+#### 固定コレクションウィンドウ
+
+コレクションウィンドウは、レジストリ内の各データプロバイダーのコレクション期間に基づき、`/NEWR/GENERATE_DC_INTERVAL`（トランザクション`/NEWR/GEN_DC_INTRVAL`）によって事前に生成されます。たとえば、5分間の期間では1日あたり288のウィンドウが生成され、2時間の期間では12のウィンドウが生成されます。ウィンドウの境界はUTCで固定されているため、ジョブが遅延またはスキップされても、データのギャップが作成されるのではなく、次回の実行のためにウィンドウが残されます。
+
+ジェネレーターは4つのモードをサポートしています：
+
+* **Generate the day&apos;s windows \[その日のウィンドウを生成]** — デフォルト、毎日スケジュールされます
+* **1日分のすべてのウィンドウを削除して再生成します。**
+* **Delete and regenerate future windows only \[将来のウィンドウのみを削除して再生成]** — 1日の途中の期間変更用です。
+* **Initial setup**\[初期設定]—選択したUTC時間からコレクションを開始します
+
+#### モニターシステムごとの並列処理
+
+各データプロバイダー、CALLID、および収集ウィンドウは、独立した作業単位です。パラレルモードでは、Collection Manager \[コレクションマネージャー]はこれらの単位を並列タスクの制限付きプールに投入し、ディスパッチする前にワークプロセスの可用性を確認し、1つの失敗したCALLIDが他のCALLIDに影響を与えないように障害を分離します。シーケンシャルモードは、テストおよびトラブルシューティングのために引き続き利用可能です。
+
+#### 自動リトライとリカバリー
+
+* **ステータス駆動型リトライ**：回復可能なエラーで終了したWindowsは、設定された再試行回数を上限として、後の実行で自動的に再試行されます。
+* **RFCエラー保護**：モニターシステムに障害が発生した場合、そのウィンドウは保持され、保護条件がクリアされると自動的に回復します。
+* **ペイロードの永続化**：New Relicへの送信が失敗した場合、ペイロードは`/NEWR/DC_PAYLOAD`に保存され、データを再収集することなく再送されます。個別の再送プログラム`/NEWR/RESEND_FAILED_API_TRANS`は不要になりました。
+* **古いレコードの回復**：キャンセルされたジョブやシステム障害によって進行中のままになっているウィンドウは、そのジョブがまだ実行中でない限り、検出されて回復されます。
+* **取り込みのカットオフ**：データタイプのNew Relic取り込み制限よりも古いWindowsは再試行されず、ステータス`OLDR`でクローズされます。
+
+#### ステータス追跡
+
+バージョン5.0では、新しいテーブルを通じて各収集ウィンドウを追跡します：
+
+<table>
+<thead>
+<tr>
+<th>
+オブジェクト
+</th>
+
+<th>
+目的
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/DC_INTRVAL`
+</td>
+
+<td>
+データプロバイダー、CALLID、および収集ウィンドウごとに1行（ステータスと再試行回数を含む）
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_RUNLOGS`
+</td>
+
+<td>
+ウィンドウの実行ごとに1行：ジョブ、収集および送信時間、レコード数、サイズ、HTTPコード、New RelicレスポンスID、メッセージ
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_STATLOG`
+</td>
+
+<td>
+タイムスタンプ付きの、すべてのウィンドウのすべてのステータス変更
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_PAYLOAD`
+</td>
+
+<td>
+再送のために保持されたペイロード、またはトラブルシューティングの要求に応じて保存されたペイロード
+</td>
+</tr>
+</tbody>
+</table>
+
+各ウィンドウは定義されたステータスを遷移し、`YTBP`（未処理）から最終ステータス：`TRSS`（送信成功）、`NODA`（データなし）、`OLDR`（取り込み期限超過）、または`ABRT`（再試行制限到達）のいずれかへと移動します。
+
+#### New Relicでの自己監視
+
+新しいデータプロバイダー`NR_COLLMGR_SM`は、Collection Manager自体のログをイベントとしてNew Relicに送信します：ジョブログ、中止されたWindows、テーブル更新エラー、ステータスの不一致、およびステータスフローの異常。監視グループ`SELF_MON`の中央監視システムにのみ設定してください。
+
+### 簡素化されたインストレーション
+
+新しいインストレーションメニュー（トランザクション`/NEWR/INSTALL`）は、**Install New Release and Patch**\[新しいリリースとパッチのインストール]の下にある**Copy Template Tables from Client 000**\[クライアント000からテンプレートテーブルをコピー]、**Define the Monitored Systems**\[モニター対象システムの定義]、**Post Installation**\[インストレーション後]、その後に続く**Data Provider Registry Maintenance**\[データプロバイダーレジストリのメンテナンス]の順に、インストレーションとアップグレードを案内します。高度な機能は、**Expert Mode**\[エキスパートモード]の下にグループ化されています。
+
+**RFC-based and API-based monitoring**\[RFCベースおよびAPIベースの監視]には、それぞれ**Define the Monitored Systems**\[モニター対象システムの定義]の下に独自のサブフォルダーがあるため、接続しているシステムに適用されるステップのみが表示されます。
+
+**Automatic destination creation**\[宛先の自動作成]：`/NEWR/CREATE_RFC_DESTINATION`は、ご利用のリージョンと環境用に6つのNew Relicテレメトリー宛先を作成し、SAPクラウドインテグレーション、SAP Cloud ALM、BTPユーザーデータ管理、およびCloud Foundry用の認証宛先を作成します。トランザクションSM59で1つずつ作成する必要はもうありません。
+
+**Automatic job scheduling**\[ジョブの自動スケジュール]：`/NEWR/SYS_CREATE_NR_JOB`は、テンプレートから必要なバックグラウンドジョブをスケジュールします。
+
+**多言語サポート**：ABAPコネクターが英語以外の言語で使用できるようになりました。
+
+### 新しいデータプロバイダー
+
+<table>
+<thead>
+<tr>
+<th>
+エリア
+</th>
+
+<th>
+データプロバイダー
+</th>
+
+<th>
+収集される内容
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_JAM_DEF`、 `NR_CALM_JAM_RUN` 、 `NR_CALM_JAM_RUN_STEPS`
+</td>
+
+<td>
+ジョブと自動化の監視 — ジョブ定義、開始/終了時刻とステータスを含む実行、および個々のジョブステップの生の実行データ
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_CS_ANALYTICS`
+</td>
+
+<td>
+設定およびセキュリティ分析 — 設定のドリフト、セキュリティベースライン、およびコンプライアンスを追跡するための、ストアごとにグループ化された各サービスの設定項目
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud Identity Services
+</td>
+
+<td>
+`NR_CIS_CONN_CHECK`
+</td>
+
+<td>
+OpenID Connectディスカバリーを使用したIdentity Authenticationテナントの可用性（ping）チェック
+</td>
+</tr>
+
+<tr>
+<td>
+SAP BTP：Cloud Foundry
+</td>
+
+<td>
+`NR_CF_AUDIT_LOG`
+</td>
+
+<td>
+Cloud Foundry監査ログイベント
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP：セキュリティ
+</td>
+
+<td>
+`NR_SAP_ROLE_CHANGE`
+</td>
+
+<td>
+ロール割り当ての変更 — ロール、ユーザー、有効期間、変更者、トランザクション、および新旧の値を伴う、ユーザーへのロールの追加または削除
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP：ワークフロー
+</td>
+
+<td>
+`NR_SAP_EVENT_QUEUE`
+</td>
+
+<td>
+Event Queue Administration \[イベントキュー管理]（トランザクションSWEQADM）に表示される、ワークフローイベントキューエントリ
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP：キュー
+</td>
+
+<td>
+`NR_SAP_QRFC_OUTBOUND_CONNETION`
+</td>
+
+<td>
+最大キュー容量設定および最終スケジューラー更新時刻を含む、qRFCアウトバウンドスケジューラ宛先（トランザクションSMQS）
+</td>
+</tr>
+
+<tr>
+<td>
+Webサービス
+</td>
+
+<td>
+`NR_SAP_ABAP_WS_ERRLOG`
+</td>
+
+<td>
+失敗したXMLメッセージからの詳細なエラーメッセージを含むWebサービスエラーログエントリ
+</td>
+</tr>
+
+<tr>
+<td>
+セルフ監視
+</td>
+
+<td>
+`NR_COLLMGR_SM`
+</td>
+
+<td>
+Collection Managerジョブログ、中断されたウィンドウ、テーブル更新エラー、ステータスの不一致、およびステータスフローの異常
+</td>
+</tr>
+</tbody>
+</table>
+
+**ジョブ・フィルターの強化**：`NR_SAP_JOB_ALL`および`NR_SAP_JOB_LOG`に3つの新しい選択パラメーター — `JOB_USER`、`AUTH_USER`、および`JOB_STATUS` — が追加され、それぞれでincludeまたはexclude、およびEQ、NE、CP、またはNP演算子を使用できます。
+
+**アプリケーションログの改善**（`NR.SAP.LOG.APPLOG`）：各アプリケーションログメッセージは、1つのXMLブロックではなく、それぞれ独立したログエントリとして送信されるようになりました。XMLタグは個別の属性になり、4,096文字を超えるテキストは切り捨てられなくなります。
+
+### 解決された問題
+
+<table>
+<thead>
+<tr>
+<th>
+データプロバイダー
+</th>
+
+<th>
+解決済みのイシュー
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+IDocデータプロバイダー
+</td>
+
+<td>
+IDocステータスデータ取得時のデータギャップ
+</td>
+</tr>
+
+<tr>
+<td>
+すべて（v3.0 Collection Manager）
+</td>
+
+<td>
+ジョブの開始が遅れると、計算されたコレクション期間がずれ、コレクションサイクルがスキップされる可能性があります。バージョン5.0では、固定コレクションウィンドウが設計上これを防ぎます。
+</td>
+</tr>
+
+<tr>
+<td>
+すべて（v3.0ランタイム計算）
+</td>
+
+<td>
+12～23時間のコレクション期間では、24時間分のデータが収集されていました。バージョン5.0では、期間は事前に生成されたウィンドウによって定義されます。
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_BTP_IS_MPL`、 `NR_CALM_RUM_TRACE` 、 `NR_CLOUD_CONNECTOR`
+</td>
+
+<td>
+Epoch時間が誤ったABAPタイムスタンプに変換されました。
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_SAP_HDB_RECORDS`
+</td>
+
+<td>
+収集と送信が成功しているにもかかわらず、New Relicでカスタムイベントが表示されない
+</td>
+</tr>
+
+<tr>
+<td>
+すべてのHANA\_DBデータプロバイダー
+</td>
+
+<td>
+1つの中央監視システムから複数のHANAデータベースをモニターする場合のHANA接続エラー
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_API_CONC_CHECK`
+</td>
+
+<td>
+SAP HANA上で実行されているSAP Solution Managerでは機能しませんでした。
+</td>
+</tr>
+
+<tr>
+<td>
+EWMデータプロバイダー
+</td>
+
+<td>
+EWMデータプロバイダーにおける不一致
+</td>
+</tr>
+</tbody>
+</table>
+
+### 置き換えられたオブジェクトと廃止されたオブジェクト
+
+<table>
+<thead>
+<tr>
+<th>
+v3.0オブジェクト
+</th>
+
+<th>
+v5.0でのステータス
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/ABAP_COLLECTION_MANAGERN`
+</td>
+
+<td>
+置き換え先 `/NEWR/DATA_COLLECTION_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_ABAP_COLL_MANAGER`
+</td>
+
+<td>
+置き換え先 `/NEWR/CL_DATA_COLL_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/ONE_COLLECTION`
+</td>
+
+<td>
+新しいCollection Manager \[コレクション・マネージャー]にマージされました
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_NR_DP_RUNTIME`、テーブル `/NEWR/DPRUNTIME`
+</td>
+
+<td>
+事前生成されたウィンドウ（`/NEWR/GENERATE_DC_INTERVAL`、`/NEWR/DC_INTRVAL`）に置き換えられました。
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/RESEND_FAILED_API_TRANS`、テーブル `/NEWR/APITRANLOG`
+</td>
+
+<td>
+廃止 — 再送とロギングはCollection Manager \[コレクション・マネージャー]によって処理されるようになりました
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/API_PAYLOAD`
+</td>
+
+<td>
+置き換え先 `/NEWR/API_PAYLOAD_V2`
+</td>
+</tr>
+</tbody>
+</table>
+
+**提供リストから削除されたデータプロバイダー**：`NR_SAP_JOB`、`NR_SAP_PI_PO_XML`、`NR_SAP_PROGRAM`、および`NR.SAP.SYSTEM.PROCESS`は、バージョン5.0では提供されなくなりました。いずれかを使用している場合は、アップグレード後にデータプロバイダーレジストリでそれらのエントリを確認し、そのデータに依存するダッシュボードやアラートを更新してください。
+
+## サポートされているSAPバージョン
+
+<table>
+<thead>
+<tr>
+<th>
+SAP\_BASIS
+</th>
+
+<th>
+SAP\_ABA
+</th>
+
+<th>
+ST-PI
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+740
+</td>
+
+<td>
+該当なし
+</td>
+
+<td>
+SP16以降
+</td>
+</tr>
+
+<tr>
+<td>
+750、751、752、753
+</td>
+
+<td>
+75A、75B、75C、75D
+</td>
+
+<td>
+SP16以降
+</td>
+</tr>
+
+<tr>
+<td>
+754、755、756、757、758
+</td>
+
+<td>
+75E、75F、75G、75H、75I
+</td>
+
+<td>
+SP16以降
+</td>
+</tr>
+</tbody>
+</table>
+
+記載されていないSAPバージョンについては、New Relicアカウントチームにご相談ください。NetWeaver、ECC、S/4HANA Foundation、BW on S/4HANA、およびS/4HANA 2025システムタイプについては、[補足インストレーションパッケージ](/docs/sap-solutions/abap-edition/install-and-configure/supplementary-packages)を参照してください。
+
+## バージョン5.0をインストールします。
+
+インストレーションタイプに一致するパッケージを使用してください：
+
+* `K-500AOIINNEWR.SAR` — 新規インストレーション
+* `K-500AOUINNEWR.SAR` — バージョン3.0からのアップグレード
+
+完全なインストレーション手順については、[インストレーションガイド](/docs/sap-solutions/abap-edition/install-and-configure/install-new-relic-sap-abap-add-on-package)をご覧ください。
+
+## バージョン3.0からのアップグレード
+
+<Callout variant="important">
+アップグレード後に監視グループを再選択してください。元の監視グループは、バージョン3.0から引き継がれません。
+</Callout>
+
+段階的なアップグレード手順については、[バージョン3.0からのアップグレード](/docs/sap-solutions/abap-edition/upgrade/install-upgrade-package)をご覧ください。
+
+アップグレード後、バージョン3.0（`/NEWR/RESEND_FAILED_API_TRANS`）からのスケジュールされた再送信ジョブは不要になります。バージョン5.0は再送信を自動的に処理します。

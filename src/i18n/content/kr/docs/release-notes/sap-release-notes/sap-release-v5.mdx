@@ -1,0 +1,530 @@
+---
+subject: SAP monitoring
+releaseDate: '2026-11-23'
+title: 버전 5.0 릴리스
+translationType: machine
+---
+
+## 이번 버전의 새로운 기능은 무엇인가요?
+
+버전 5.0에서는 데이터 수집 엔진을 재구축하고, 설치를 간소화하며, SAP Cloud ALM, SAP BTP 및 ABAP 시스템을 위한 새로운 데이터 제공자를 추가합니다.
+
+### 재설계된 Collection Manager \[컬렉션 매니저]
+
+Collection Manager \[수집 관리자]는 새로운 프로그램 `/NEWR/DATA_COLLECTION_MANAGER` (트랜잭션 `/NEWR/DATA_COLLMGR`)으로 재구축되었습니다. 이는 단일 프로그램으로 병합된 `/NEWR/ABAP_COLLECTION_MANAGERN` 및 `/NEWR/ONE_COLLECTION` 래퍼를 대체합니다.
+
+#### 고정 수집 윈도우
+
+수집 윈도우는 레지스트리에 있는 각 데이터 공급자의 수집 기간을 기반으로 `/NEWR/GENERATE_DC_INTERVAL` (트랜잭션 `/NEWR/GEN_DC_INTRVAL`)에 의해 사전에 생성됩니다. 예를 들어 5분 주기는 하루에 288개의 윈도우를 생성하고, 2시간 주기는 12개를 생성합니다. 윈도우 경계는 UTC로 고정되어 있으므로 작업이 지연되거나 누락된 경우 데이터 공백을 만드는 대신 다음 실행을 위해 윈도우를 남겨둡니다.
+
+생성기는 네 가지 모드를 지원합니다:
+
+* **Generate the day&apos;s windows** \[일일 시간대 생성]: 기본적으로 매일 실행되도록 예약되어 있습니다.
+* **하루 동안의 모든 윈도우 삭제 및 재생성**
+* **Delete and regenerate future windows only** \[향후 시간대만 삭제 및 재생성]: 당일 기간이 변경될 경우 사용합니다.
+* **Initial setup \[초기 설정]**은 선택한 UTC 시간부터 수집을 시작합니다.
+
+#### 모니터 시스템별 병렬 처리
+
+각 데이터 제공자, CALLID 및 수집 윈도우는 독립적인 작업 단위입니다. 병렬 모드에서 Collection Manager \[수집 관리자]는 이러한 단위를 제한된 병렬 작업 풀에 제출하고, 디스패치하기 전에 작업 프로세스의 가용성을 확인하며, 하나의 실패한 CALLID가 다른 CALLID에 영향을 미치지 않도록 실패를 격리합니다. 테스트 및 문제 진단, 해결을 위해 순차 모드는 계속 사용할 수 있습니다.
+
+#### 자동 재시도 및 복구
+
+* **상태 기반 재시도**: 복구 가능한 오류로 종료되는 Windows는 설정 가능한 재시도 횟수까지 이후 실행에서 자동으로 재시도됩니다.
+* **RFC 오류 보호**: 모니터 시스템에 장애가 발생하면 해당 windows는 보류되고 보호 조건이 해제되면 자동으로 복구됩니다.
+* **Payload persistence** \[페이로드 지속성]: 뉴렐릭으로의 전송이 실패하면, 데이터를 다시 수집하지 않고 `/NEWR/DC_PAYLOAD`에 페이로드를 저장한 후 다시 전송합니다. 별도의 재전송 프로그램 `/NEWR/RESEND_FAILED_API_TRANS`은(는) 더 이상 필요하지 않습니다.
+* **Stale-record recovery \[오래된 레코드 복구]**: 취소된 작업이나 시스템 오류로 인해 진행 중인 상태로 남겨진 Windows는 해당 작업이 여전히 실행 중이 아닌 한 감지되어 복구됩니다.
+* **수집 차단**: 해당 데이터 유형의 뉴렐릭 수집 한도보다 오래된 Windows는 재시도되지 않고 `OLDR` 상태로 닫힙니다.
+
+#### 상태 추적
+
+버전 5.0은 새로운 테이블을 통해 각 수집 윈도우를 추적합니다:
+
+<table>
+<thead>
+<tr>
+<th>
+물체
+</th>
+
+<th>
+목적
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/DC_INTRVAL`
+</td>
+
+<td>
+데이터 제공자, CALLID 및 수집 기간당 하나의 행(상태 및 재시도 횟수 포함)
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_RUNLOGS`
+</td>
+
+<td>
+window 실행당 1개의 행: 작업, 수집 및 전송 시간, 레코드 수, 크기, HTTP 코드, 뉴렐릭 응답 ID, 메시지
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_STATLOG`
+</td>
+
+<td>
+타임스탬프가 포함된 모든 윈도우의 모든 상태 변경
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_PAYLOAD`
+</td>
+
+<td>
+재전송을 위해 보관되거나 문제 진단, 해결을 위해 요청 시 저장되는 페이로드
+</td>
+</tr>
+</tbody>
+</table>
+
+각 윈도우는 `YTBP` (아직 처리되지 않음)에서 시작하여 최종 상태인 `TRSS` (성공적으로 전송됨), `NODA` (데이터 없음), `OLDR` (수집 마감 시간 초과) 또는 `ABRT` (재시도 한도 도달) 중 하나로 정의된 상태를 거칩니다.
+
+#### 뉴렐릭에서의 셀프 모니터링
+
+새로운 데이터 제공자 `NR_COLLMGR_SM`은(는) Collection Manager \[수집 관리자]의 자체 로그를 뉴렐릭에 이벤트로 전송하며, 여기에는 작업 로그, 중단된 윈도우, 테이블 업데이트 오류, 상태 불일치 및 상태 흐름 이상 징후가 포함됩니다. 모니터링 그룹 `SELF_MON`의 중앙 모니터링 시스템에 대해서만 구성하십시오.
+
+### 간소화된 설치
+
+새로운 설치 메뉴(트랜잭션 `/NEWR/INSTALL`)는 **Install New Release and Patch \[새 릴리스 및 패치 설치]**의 하위 메뉴인 **Copy Template Tables from Client 000 \[클라이언트 000에서 템플릿 테이블 복사]**, **Define the Monitored Systems \[모니터 시스템 정의]** 및 **Post Installation \[설치 후]** 순서로 설치 및 업그레이드를 안내하며, 이어서 **Data Provider Registry Maintenance \[데이터 제공자 레지스트리 유지보수]**를 진행합니다. 고급 기능은 **Expert Mode \[전문가 모드]** 아래에 그룹화되어 있습니다.
+
+**RFC-based and API-based monitoring \[RFC 기반 및 API 기반 모니터링]**은 각각 **Define the Monitored Systems** \[모니터 시스템 정의] 아래에 자체 하위 폴더가 있으므로 연결 중인 시스템에 해당하는 단계만 표시됩니다.
+
+**Automatic destination creation \[자동 대상 생성]**: `/NEWR/CREATE_RFC_DESTINATION`은(는) 사용자의 지역과 환경에 맞는 6개의 뉴렐릭 텔레메트리 대상과 SAP 클라우드 통합, SAP Cloud ALM, BTP 사용자 데이터 관리 및 Cloud Foundry에 대한 인증 대상을 생성합니다. 더 이상 트랜잭션 SM59에서 하나씩 생성할 필요가 없습니다.
+
+**Automatic job scheduling \[자동 작업 예약]**: `/NEWR/SYS_CREATE_NR_JOB`은(는) 템플릿에서 필요한 백그라운드 작업을 예약합니다.
+
+**다국어 지원**: 이제 영어가 아닌 다른 언어에서도 ABAP 커넥터를 사용할 수 있습니다.
+
+### 새로운 데이터 제공업체
+
+<table>
+<thead>
+<tr>
+<th>
+지역
+</th>
+
+<th>
+데이터 제공자
+</th>
+
+<th>
+수집되는 내용
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_JAM_DEF`, `NR_CALM_JAM_RUN` , `NR_CALM_JAM_RUN_STEPS`
+</td>
+
+<td>
+작업 및 자동화 모니터링: 작업 정의, 시작/종료 시간 및 상태가 포함된 실행 내역, 개별 작업 단계에 대한 원시 실행 데이터
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_CS_ANALYTICS`
+</td>
+
+<td>
+설정 및 보안 분석은 설정 변경 사항, 보안 기준 및 규정 준수를 추적하기 위해 저장소별로 그룹화된 각 서비스의 설정 항목을 제공합니다.
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud Identity Services
+</td>
+
+<td>
+`NR_CIS_CONN_CHECK`
+</td>
+
+<td>
+OpenID Connect 검색을 사용한 Identity Authentication 테넌트의 가용성(ping) 확인
+</td>
+</tr>
+
+<tr>
+<td>
+SAP BTP: Cloud Foundry
+</td>
+
+<td>
+`NR_CF_AUDIT_LOG`
+</td>
+
+<td>
+Cloud Foundry 감사 로그 이벤트
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP: 보안
+</td>
+
+<td>
+`NR_SAP_ROLE_CHANGE`
+</td>
+
+<td>
+역할 할당 변경: 사용자에게 추가되거나 제거된 역할(역할, 사용자, 유효 기간, 변경자, 트랜잭션, 이전 값 및 새 값 포함)
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP: 워크플로우
+</td>
+
+<td>
+`NR_SAP_EVENT_QUEUE`
+</td>
+
+<td>
+Event Queue Administration \[이벤트 대기열 관리]\(트랜잭션 SWEQADM)에 표시된 워크플로우 이벤트 대기열 항목
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP: 대기열
+</td>
+
+<td>
+`NR_SAP_QRFC_OUTBOUND_CONNETION`
+</td>
+
+<td>
+최대 큐 용량 설정 및 마지막 스케줄러 업데이트 시간을 포함한 qRFC 아웃바운드 스케줄러 대상(트랜잭션 SMQS)
+</td>
+</tr>
+
+<tr>
+<td>
+웹 서비스
+</td>
+
+<td>
+`NR_SAP_ABAP_WS_ERRLOG`
+</td>
+
+<td>
+실패한 XML 메시지의 자세한 오류 메시지가 포함된 웹 서비스 오류 로그 항목
+</td>
+</tr>
+
+<tr>
+<td>
+자체 모니터링
+</td>
+
+<td>
+`NR_COLLMGR_SM`
+</td>
+
+<td>
+Collection Manager 작업 로그, 중단된 윈도우, 테이블 업데이트 오류, 상태 불일치 및 상태 흐름 이상 징후
+</td>
+</tr>
+</tbody>
+</table>
+
+**Job filter enhancements** \[작업 필터 개선 사항]: `NR_SAP_JOB_ALL` 및 `NR_SAP_JOB_LOG`에 3개의 새로운 선택 파라미터인 `JOB_USER`, `AUTH_USER`, `JOB_STATUS`가 추가되었습니다. 각 파라미터는 포함 또는 제외 기능과 EQ, NE, CP, NP 연산자를 지원합니다.
+
+**애플리케이션 로그 개선** (`NR.SAP.LOG.APPLOG`): 이제 각 애플리케이션 로그 메시지가 하나의 XML 블록 대신 개별 로그 항목으로 전송됩니다. XML 태그는 개별 속성이 되며, 4,096자를 초과하는 텍스트는 더 이상 잘리지 않습니다.
+
+### 해결된 문제
+
+<table>
+<thead>
+<tr>
+<th>
+데이터 제공자
+</th>
+
+<th>
+문제 해결됨
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+IDoc 데이터 제공자
+</td>
+
+<td>
+IDoc 상태 데이터를 검색할 때 발생하는 데이터 공백
+</td>
+</tr>
+
+<tr>
+<td>
+모두(v3.0 Collection Manager \[컬렉션 매니저])
+</td>
+
+<td>
+작업 시작이 지연되면 계산된 수집 주기가 변경되어 수집 주기를 건너뛸 수 있습니다. 버전 5.0에서는 고정된 수집 윈도우가 설계상 이를 방지합니다.
+</td>
+</tr>
+
+<tr>
+<td>
+모두(v3.0 런타임 계산)
+</td>
+
+<td>
+12시간에서 23시간 사이의 수집 기간은 24시간의 데이터를 수집했습니다. 버전 5.0에서는 주기가 미리 생성된 윈도우에 의해 정의됩니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_BTP_IS_MPL`, `NR_CALM_RUM_TRACE` , `NR_CLOUD_CONNECTOR`
+</td>
+
+<td>
+Epoch 시간이 잘못된 ABAP 타임스탬프로 변환되었습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_SAP_HDB_RECORDS`
+</td>
+
+<td>
+성공적인 수집 및 전송에도 불구하고 뉴렐릭에서 커스텀 대시보드가 표시되지 않음
+</td>
+</tr>
+
+<tr>
+<td>
+모든 HANA\_DB 데이터 제공자
+</td>
+
+<td>
+하나의 중앙 모니터링 시스템에서 여러 HANA 데이터베이스를 모니터할 때 발생하는 HANA 연결 오류
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_API_CONC_CHECK`
+</td>
+
+<td>
+SAP HANA에서 실행되는 SAP Solution Manager에서 작동하지 않았습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+EWM 데이터 제공자
+</td>
+
+<td>
+EWM 데이터 제공자의 불일치
+</td>
+</tr>
+</tbody>
+</table>
+
+### 대체 및 폐기된 객체
+
+<table>
+<thead>
+<tr>
+<th>
+v3.0 오브젝트
+</th>
+
+<th>
+v5.0의 상태
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/ABAP_COLLECTION_MANAGERN`
+</td>
+
+<td>
+다음으로 대체됨 `/NEWR/DATA_COLLECTION_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_ABAP_COLL_MANAGER`
+</td>
+
+<td>
+다음으로 대체됨 `/NEWR/CL_DATA_COLL_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/ONE_COLLECTION`
+</td>
+
+<td>
+새로운 Collection Manager \[수집 관리자]에 병합되었습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_NR_DP_RUNTIME`, 표 `/NEWR/DPRUNTIME`
+</td>
+
+<td>
+미리 생성된 윈도우(`/NEWR/GENERATE_DC_INTERVAL`, `/NEWR/DC_INTRVAL`)로 대체되었습니다
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/RESEND_FAILED_API_TRANS`, 표 `/NEWR/APITRANLOG`
+</td>
+
+<td>
+이제 재전송 및 로그 기록은 Collection Manager에서 처리하므로 더 이상 사용되지 않습니다.
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/API_PAYLOAD`
+</td>
+
+<td>
+다음으로 대체됨 `/NEWR/API_PAYLOAD_V2`
+</td>
+</tr>
+</tbody>
+</table>
+
+**제공된 목록에서 제거된 데이터 제공자**: `NR_SAP_JOB`, `NR_SAP_PI_PO_XML`, `NR_SAP_PROGRAM` 및 `NR.SAP.SYSTEM.PROCESS`은(는) 더 이상 버전 5.0과 함께 제공되지 않습니다. 이 중 하나라도 사용하는 경우, 업그레이드 후 Data Provider Registry \[데이터 제공자 레지스트리]에서 해당 항목을 확인하고 해당 데이터에 의존하는 대시보드 또는 알림을 업데이트하십시오.
+
+## 지원되는 SAP 버전
+
+<table>
+<thead>
+<tr>
+<th>
+SAP\_BASIS
+</th>
+
+<th>
+SAP\_ABA
+</th>
+
+<th>
+ST-PI
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+740
+</td>
+
+<td>
+해당 없음
+</td>
+
+<td>
+SP16 이상
+</td>
+</tr>
+
+<tr>
+<td>
+750, 751, 752, 753
+</td>
+
+<td>
+75A, 75B, 75C, 75D
+</td>
+
+<td>
+SP16 이상
+</td>
+</tr>
+
+<tr>
+<td>
+754, 755, 756, 757, 758
+</td>
+
+<td>
+75E, 75F, 75G, 75H, 75I
+</td>
+
+<td>
+SP16 이상
+</td>
+</tr>
+</tbody>
+</table>
+
+목록에 없는 SAP 버전에 대해서는 뉴렐릭 계정 팀에 문의하십시오. NetWeaver, ECC, S/4HANA Foundation, BW on S/4HANA 및 S/4HANA 2025 시스템 유형에 대해서는 [추가 설치 패키지](/docs/sap-solutions/abap-edition/install-and-configure/supplementary-packages)를 참조하십시오.
+
+## 버전 5.0 설치
+
+설치 유형에 맞는 패키지를 사용하십시오:
+
+* `K-500AOIINNEWR.SAR` 신규 설치
+* `K-500AOUINNEWR.SAR` 버전 3.0에서 업그레이드
+
+전체 설치 절차는 [설치 가이드](/docs/sap-solutions/abap-edition/install-and-configure/install-new-relic-sap-abap-add-on-package)를 참조하십시오.
+
+## 버전 3.0에서 업그레이드
+
+<Callout variant="important">
+업그레이드 후 모니터링 그룹을 다시 선택하십시오. 원래 모니터링 그룹은 버전 3.0에서 이전되지 않습니다.
+</Callout>
+
+단계별 업그레이드 절차는 [버전 3.0에서 업그레이드](/docs/sap-solutions/abap-edition/upgrade/install-upgrade-package)를 참조하십시오.
+
+업그레이드 후에는 버전 3.0(`/NEWR/RESEND_FAILED_API_TRANS`)의 예약된 재제출 작업이 더 이상 필요하지 않습니다. 버전 5.0은 재전송을 자동으로 처리합니다.

@@ -1,0 +1,530 @@
+---
+subject: SAP monitoring
+releaseDate: '2026-11-23'
+title: Sortie de la version 5.0
+translationType: machine
+---
+
+## Nouveautés de cette version
+
+La version 5.0 reconstruit le moteur de collecte de données, simplifie l&apos;installation, et ajoute de nouveaux fournisseurs de données pour SAP Cloud ALM, SAP BTP, et les systèmes ABAP.
+
+### Collection Manager repensé
+
+Le Collection Manager est reconstruit dans un nouveau programme `/NEWR/DATA_COLLECTION_MANAGER` (transaction `/NEWR/DATA_COLLMGR`). Il remplace `/NEWR/ABAP_COLLECTION_MANAGERN` et le wrapper `/NEWR/ONE_COLLECTION`, qui sont fusionnés en un seul programme.
+
+#### Fenêtres de collecte fixes
+
+Les fenêtres de collecte sont générées à l&apos;avance par `/NEWR/GENERATE_DC_INTERVAL` (transaction `/NEWR/GEN_DC_INTRVAL`), en fonction de la période de collecte de chaque fournisseur de données dans le registre. Par exemple, une période de 5 minutes produit 288 fenêtres par jour, et une période de 2 heures en produit 12. Les limites des fenêtres sont fixes en UTC, donc un job en retard ou ignoré laisse la fenêtre pour la prochaine exécution au lieu de créer une lacune de données.
+
+Le générateur prend en charge quatre modes :
+
+* **Générer les fenêtres du jour** : par défaut, planifié quotidiennement
+* **Supprimer et régénérer toutes les windows pour une journée**
+* **Supprimer et régénérer uniquement les fenêtres futures** : pour un changement de période en cours de journée
+* **Configuration initiale** : démarre la collecte à partir d’une heure UTC choisie
+
+#### Traitement parallèle par système monitoré
+
+Chaque fournisseur de données, CALLID, et fenêtre de collecte est une unité de travail indépendante. En mode parallèle, le Collection Manager soumet ces unités à un pool limité de tâches parallèles, vérifie la disponibilité des processus de travail avant la distribution, et isole les échecs afin qu’un CALLID défaillant n’affecte pas les autres. Le mode séquentiel reste disponible pour les tests et le dépannage.
+
+#### Nouvelle tentative et récupération automatiques
+
+* **Nouvelle tentative basée sur le statut**: les windows qui se terminent par une erreur récupérable sont automatiquement relancées par des exécutions ultérieures, jusqu’à un nombre configurable de tentatives.
+* **Protection contre les erreurs RFC**: lorsqu&apos;un système monitoré tombe en panne, ses fenêtres sont suspendues et récupérées automatiquement une fois que la condition de protection est levée.
+* **Persistance de la charge**: lorsque la transmission à New Relic échoue, la charge est sauvegardée dans `/NEWR/DC_PAYLOAD` et renvoyée sans avoir à collecter à nouveau les données. Le programme de renvoi distinct `/NEWR/RESEND_FAILED_API_TRANS` n&apos;est plus nécessaire.
+* **Récupération des enregistrements obsolètes**: les fenêtres laissées en cours par une tâche annulée ou une défaillance du système sont détectées et récupérées, à moins que leur tâche ne soit toujours en cours d’exécution.
+* **Limite d&apos;ingestion**: les fenêtres plus anciennes que la limite d&apos;ingestion de New Relic pour leur type de données sont fermées avec le statut `OLDR` au lieu de faire l&apos;objet d&apos;une nouvelle tentative.
+
+#### Suivi du statut
+
+La version 5.0 suit chaque fenêtre de collecte via de nouvelles tables :
+
+<table>
+<thead>
+<tr>
+<th>
+Objet
+</th>
+
+<th>
+But
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/DC_INTRVAL`
+</td>
+
+<td>
+Une ligne par fournisseur de données, CALLID, et fenêtre de collecte, avec le statut et le nombre de tentatives
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_RUNLOGS`
+</td>
+
+<td>
+Une ligne par exécution d&apos;une fenêtre : tâche, heures de collecte et de transmission, nombre d&apos;enregistrements, taille, code HTTP, ID de réponse New Relic, message
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_STATLOG`
+</td>
+
+<td>
+Chaque changement de statut de chaque fenêtre, avec horodatage
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/DC_PAYLOAD`
+</td>
+
+<td>
+Charges conservées pour retransmission, ou sauvegardées sur demande pour le dépannage
+</td>
+</tr>
+</tbody>
+</table>
+
+Chaque fenêtre passe par des statuts définis, de `YTBP` (à traiter) à un statut final : `TRSS` (envoyé avec succès), `NODA` (aucune donnée), `OLDR` (au-delà de la limite d’ingestion), ou `ABRT` (limite de tentatives atteinte).
+
+#### Auto-monitoring dans New Relic
+
+Le nouveau fournisseur de données `NR_COLLMGR_SM` envoie les propres logs du Collection Manager à New Relic sous forme d&apos;événements : le log du job, les fenêtres abandonnées, les erreurs de mise à jour de table, les incohérences de statut, et les anomalies de flux de statut. Configurez-le uniquement pour le système de monitoring central dans le groupe de monitoring `SELF_MON`.
+
+### Installation simplifiée
+
+Un nouveau menu d&apos;installation (transaction `/NEWR/INSTALL`) vous guide à travers l&apos;installation et la mise à niveau dans l&apos;ordre : **Copy Template Tables from Client 000**, **Define the Monitored Systems**, et **Post Installation** sous **Install New Release and Patch**, suivi de **Data Provider Registry Maintenance**. Les fonctions avancées sont regroupées sous le **Expert Mode**.
+
+Le **monitoring basé sur RFC et celui basé sur API** ont chacun leur propre sous-dossier sous **Define the Monitored Systems**, de sorte que vous ne voyez que les étapes qui s&apos;appliquent aux systèmes que vous connectez.
+
+**Création automatique de destination**: `/NEWR/CREATE_RFC_DESTINATION` crée les six destinations de télémétrie New Relic pour votre région et votre environnement, et les destinations d&apos;authentification pour SAP intégration cloud, SAP Cloud ALM, la gestion des données utilisateur BTP, et Cloud Foundry. Vous n’avez plus besoin de les créer une par une dans la transaction SM59.
+
+**Planification automatique des jobs**: `/NEWR/SYS_CREATE_NR_JOB` planifie les jobs d&apos;arrière-plan requis à partir de modèles.
+
+**Prise en charge multilingue**: le connecteur ABAP peut désormais être utilisé dans d’autres langues que l’anglais.
+
+### Nouveaux fournisseurs de données
+
+<table>
+<thead>
+<tr>
+<th>
+Zone
+</th>
+
+<th>
+Fournisseur de données
+</th>
+
+<th>
+Ce qu&apos;il collecte
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_JAM_DEF`, `NR_CALM_JAM_RUN`, `NR_CALM_JAM_RUN_STEPS`
+</td>
+
+<td>
+Monitoring des jobs et de l&apos;automatisation : définitions de jobs, exécutions avec heures de début/fin et statuts, et données d&apos;exécution brutes pour les étapes de job individuelles
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud ALM
+</td>
+
+<td>
+`NR_CALM_CS_ANALYTICS`
+</td>
+
+<td>
+Analyse de la configuration et de la sécurité - éléments de configuration de chaque service regroupés par magasin, pour le suivi de la dérive de configuration, des bases de référence de sécurité, et de la conformité
+</td>
+</tr>
+
+<tr>
+<td>
+SAP Cloud Identity Services
+</td>
+
+<td>
+`NR_CIS_CONN_CHECK`
+</td>
+
+<td>
+Vérification de la disponibilité (ping) des locataires Identity Authentication à l&apos;aide de la découverte OpenID Connect
+</td>
+</tr>
+
+<tr>
+<td>
+SAP BTP : Cloud Foundry
+</td>
+
+<td>
+`NR_CF_AUDIT_LOG`
+</td>
+
+<td>
+Événements de log d&apos;audit Cloud Foundry
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP : sécurité
+</td>
+
+<td>
+`NR_SAP_ROLE_CHANGE`
+</td>
+
+<td>
+Modifications d&apos;attribution de rôle : rôles ajoutés ou retirés aux utilisateurs, avec rôle, utilisateur, validité, modifié par, transaction, et anciennes et nouvelles valeurs
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP : workflow
+</td>
+
+<td>
+`NR_SAP_EVENT_QUEUE`
+</td>
+
+<td>
+Entrées de la file d&apos;attente d&apos;événements de workflow, comme indiqué dans l&apos;Administration de la file d&apos;attente d&apos;événements (transaction SWEQADM)
+</td>
+</tr>
+
+<tr>
+<td>
+ABAP : files d&apos;attente
+</td>
+
+<td>
+`NR_SAP_QRFC_OUTBOUND_CONNETION`
+</td>
+
+<td>
+Destinations du planificateur sortant qRFC (transaction SMQS), y compris les paramètres de capacité maximale de la file d&apos;attente, et l&apos;heure de la dernière mise à jour du planificateur
+</td>
+</tr>
+
+<tr>
+<td>
+Services web
+</td>
+
+<td>
+`NR_SAP_ABAP_WS_ERRLOG`
+</td>
+
+<td>
+Entrées du log d’erreurs du service web avec un message d’erreur détaillé provenant du message XML en échec
+</td>
+</tr>
+
+<tr>
+<td>
+Auto-monitoring
+</td>
+
+<td>
+`NR_COLLMGR_SM`
+</td>
+
+<td>
+Log de job du Collection Manager, windows abandonnées, erreurs de mise à jour de table, incohérences de statut et anomalies de flux de statut
+</td>
+</tr>
+</tbody>
+</table>
+
+**Améliorations des filtres de jobs**: `NR_SAP_JOB_ALL` et `NR_SAP_JOB_LOG` obtiennent trois nouveaux paramètres de sélection (`JOB_USER`, `AUTH_USER`, et `JOB_STATUS`), chacun avec inclure ou exclure, et les opérateurs EQ, NE, CP, ou NP.
+
+**Amélioration du log d’application** (`NR.SAP.LOG.APPLOG`) : chaque message de log d’application est désormais envoyé comme sa propre entrée de log au lieu d’un seul bloc XML. Les tags XML deviennent des attributs distincts, et les textes de plus de 4096 caractères ne sont plus tronqués.
+
+### Problèmes résolus
+
+<table>
+<thead>
+<tr>
+<th>
+Fournisseur de données
+</th>
+
+<th>
+Problème résolu
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+Fournisseurs de données IDoc
+</td>
+
+<td>
+Lacune de données lors de la récupération des données de statut IDoc
+</td>
+</tr>
+
+<tr>
+<td>
+Tous (Collection Manager v3.0)
+</td>
+
+<td>
+Un démarrage de tâche retardé pourrait décaler la période de collecte calculée et ignorer un cycle de collecte. Les fenêtres de collecte fixes empêchent cela par conception dans la version 5.0.
+</td>
+</tr>
+
+<tr>
+<td>
+Tous (calcul d&apos;exécution v3.0)
+</td>
+
+<td>
+Une période de collecte comprise entre 12 et 23 heures a collecté 24 heures de données. Dans la version 5.0, la période est définie par les fenêtres prégénérées.
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_BTP_IS_MPL`, `NR_CALM_RUM_TRACE`, `NR_CLOUD_CONNECTOR`
+</td>
+
+<td>
+Les heures Epoch ont été converties en un horodatage ABAP erroné
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_SAP_HDB_RECORDS`
+</td>
+
+<td>
+Événement personnalisé non visible dans New Relic malgré une collecte et une transmission réussies
+</td>
+</tr>
+
+<tr>
+<td>
+Tous les fournisseurs de données HANA\_DB
+</td>
+
+<td>
+Erreurs de connexion HANA lorsque plusieurs bases de données HANA sont monitorées depuis un système de monitoring central
+</td>
+</tr>
+
+<tr>
+<td>
+`NR_API_CONC_CHECK`
+</td>
+
+<td>
+Ne fonctionnait pas sur SAP Solution Manager s&apos;exécutant sur SAP HANA
+</td>
+</tr>
+
+<tr>
+<td>
+Fournisseurs de données EWM
+</td>
+
+<td>
+Écarts dans les fournisseurs de données EWM
+</td>
+</tr>
+</tbody>
+</table>
+
+### Objets remplacés et obsolètes
+
+<table>
+<thead>
+<tr>
+<th>
+objet v3.0
+</th>
+
+<th>
+Statut dans la v5.0
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+`/NEWR/ABAP_COLLECTION_MANAGERN`
+</td>
+
+<td>
+Remplacé par `/NEWR/DATA_COLLECTION_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_ABAP_COLL_MANAGER`
+</td>
+
+<td>
+Remplacé par `/NEWR/CL_DATA_COLL_MANAGER`
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/ONE_COLLECTION`
+</td>
+
+<td>
+Fusionné dans le nouveau Collection Manager
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/CL_NR_DP_RUNTIME`, table `/NEWR/DPRUNTIME`
+</td>
+
+<td>
+Remplacé par des windows prégénérées (`/NEWR/GENERATE_DC_INTERVAL`, `/NEWR/DC_INTRVAL`)
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/RESEND_FAILED_API_TRANS`, table `/NEWR/APITRANLOG`
+</td>
+
+<td>
+Obsolète : la retransmission et le logging sont désormais gérés par le Collection Manager
+</td>
+</tr>
+
+<tr>
+<td>
+`/NEWR/API_PAYLOAD`
+</td>
+
+<td>
+Remplacé par `/NEWR/API_PAYLOAD_V2`
+</td>
+</tr>
+</tbody>
+</table>
+
+**Fournisseurs de données supprimés de la liste fournie**: `NR_SAP_JOB`, `NR_SAP_PI_PO_XML`, `NR_SAP_PROGRAM`, et `NR.SAP.SYSTEM.PROCESS` ne sont plus fournis avec la version 5.0. Si vous utilisez l&apos;un d&apos;entre eux, vérifiez leurs entrées dans le registre des fournisseurs de données après la mise à niveau, et mettez à jour les dashboards ou alertes qui dépendent de leurs données.
+
+## Versions SAP prises en charge
+
+<table>
+<thead>
+<tr>
+<th>
+SAP\_BASIS
+</th>
+
+<th>
+SAP\_ABA
+</th>
+
+<th>
+ST-PI
+</th>
+</tr>
+</thead>
+
+<tbody>
+<tr>
+<td>
+740
+</td>
+
+<td>
+N/A
+</td>
+
+<td>
+SP16 ou plus tard
+</td>
+</tr>
+
+<tr>
+<td>
+750, 751, 752, 753
+</td>
+
+<td>
+75A, 75B, 75C, 75D
+</td>
+
+<td>
+SP16 ou plus tard
+</td>
+</tr>
+
+<tr>
+<td>
+754, 755, 756, 757, 758
+</td>
+
+<td>
+75E, 75F, 75G, 75H, 75I
+</td>
+
+<td>
+SP16 ou plus tard
+</td>
+</tr>
+</tbody>
+</table>
+
+Pour les versions SAP non répertoriées, consultez l’équipe de votre compte New Relic. Consultez les [packages d&apos;installation supplémentaires](/docs/sap-solutions/abap-edition/install-and-configure/supplementary-packages) pour les types de systèmes NetWeaver, ECC, S/4HANA Foundation, BW on S/4HANA, et S/4HANA 2025.
+
+## Installer la version 5.0
+
+Utilisez le package qui correspond à votre type d&apos;installation :
+
+* `K-500AOIINNEWR.SAR` — nouvelle installation
+* `K-500AOUINNEWR.SAR` — mise à niveau à partir de la version 3.0
+
+Pour la procédure d’installation complète, consultez le [guide d’installation](/docs/sap-solutions/abap-edition/install-and-configure/install-new-relic-sap-abap-add-on-package).
+
+## Mise à niveau à partir de la version 3.0
+
+<Callout variant="important">
+Sélectionnez à nouveau les groupes de monitoring après la mise à niveau. Les groupes de monitoring d’origine ne sont pas transférés depuis la version 3.0.
+</Callout>
+
+Pour la procédure de mise à niveau étape par étape, consultez la [mise à niveau à partir de la version 3.0](/docs/sap-solutions/abap-edition/upgrade/install-upgrade-package).
+
+Après la mise à niveau, le job de resoumission planifié de la version 3.0 (`/NEWR/RESEND_FAILED_API_TRANS`) n&apos;est plus nécessaire. La version 5.0 gère la retransmission automatiquement.
