@@ -1,0 +1,93 @@
+---
+title: 'Browser: Monitor web applications with OpenTelemetry'
+tags:
+  - Integrations
+  - Open source telemetry integrations
+  - OpenTelemetry
+  - OTLP
+  - Browser
+metaDescription: How to send OpenTelemetry browser telemetry to the New Relic OTLP endpoint without exposing your license key.
+freshnessValidatedDate: 2026-12-23
+---
+
+If you instrument a web application with [OpenTelemetry for browsers](https://github.com/open-telemetry/opentelemetry-browser), you can send that data to New Relic's [OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp). The OTLP endpoint requires a <InlinePopover type="licenseKey"/>, which is a private key. Your end users can read any code that runs in their browser, so you shouldn't put that key in your web application. Instead, send browser data to an OpenTelemetry Collector or proxy that you operate, and have it add the license key before forwarding the data to New Relic.
+
+<Callout variant="tip">
+  OpenTelemetry browser instrumentation is [experimental and mostly unspecified](https://opentelemetry.io/docs/languages/js/getting-started/browser/) in the OpenTelemetry project. If you want a fully supported browser monitoring experience, use the [New Relic browser agent](/docs/browser/browser-monitoring/getting-started/introduction-browser-monitoring/).
+</Callout>
+
+## Why browser OpenTelemetry data needs a gateway [#why-gateway]
+
+New Relic uses two different keys to authenticate data from different kinds of sources:
+
+* **License key**: Used by the OTLP endpoint and by most New Relic agents and integrations. It's meant to stay private, on servers and hosts you control. A license key can report any type of data to its account.
+* **Browser key**: Used only by the New Relic browser agent. It's designed to be public because it ships in your web pages. Only browser monitoring ingest endpoints accept browser keys, and you can [restrict which domains can report data](/docs/browser/new-relic-browser/configuration/monitor-or-block-specific-domains-subdomains/) for a browser app.
+
+The OTLP endpoint doesn't accept browser keys. If you use one, the endpoint rejects the request with a `403` response. This leaves two ways to authenticate browser OpenTelemetry data, and New Relic recommends only one of them:
+
+| Approach | Recommendation |
+| --- | --- |
+| Send browser data to a Collector or proxy you operate, which adds the license key and forwards the data to New Relic. | **Recommended.** Your license key never leaves infrastructure you control. |
+| Put your license key in your web application's exporter configuration. | **Not recommended.** See [Don't put your license key in a web application](#no-license-key-in-browser). |
+
+## Don't put your license key in a web application [#no-license-key-in-browser]
+
+<Callout variant="caution">
+  Never configure a browser OTLP exporter with your license key. A key that ships to the browser is public, even if it's minified, bundled, or loaded at runtime.
+</Callout>
+
+Anyone who visits your site can read a license key from your page source or their browser's network tools. With that key, they can:
+
+* Send any type of data to your account, not just browser data. That includes metrics, logs, traces, and events for any service name, which can create or alter entities in your account.
+* Increase your data ingest, which can affect your bill and your account's [data limits](/docs/data-apis/manage-data/view-system-limits/).
+
+Unlike a browser key, you can't restrict a license key to specific domains. If you've exposed a license key in a web application, [replace it](/docs/apis/intro-apis/new-relic-api-keys/#replace-license-key) and move to the gateway approach described below.
+
+## Send browser data through a gateway [#gateway]
+
+In this setup, your web application exports OTLP data to an endpoint you operate. That endpoint is a Collector that receives the data, optionally filters it, and exports it to New Relic with your license key.
+
+```
+Browser (OTel JS SDK)  →  your gateway (reverse proxy + Collector)  →  New Relic OTLP endpoint
+     no key                    adds the api-key header                    license key
+```
+
+Your end users' browsers must be able to reach the gateway, so it has to be on the public internet. Anyone can send data to a public endpoint, so treat everything it receives as untrusted. Make sure your gateway does the following:
+
+* **Allows your web application's origins.** Browsers send a CORS preflight request before exporting OTLP data, so configure the Collector's OTLP receiver to allow your web application's origins.
+* **Adds your license key.** Configure the Collector's exporter to send data to the [New Relic OTLP endpoint](/docs/opentelemetry/best-practices/opentelemetry-otlp/#configure-endpoint-port-protocol) with your license key in the `api-key` header. Your web application's exporters don't set an `api-key` header.
+* **Exports traces and logs.** OpenTelemetry browser instrumentation reports page loads and fetch requests as spans, and most other browser events as log records.
+* **Puts a reverse proxy in front of the Collector.** Don't expose the Collector directly. The OpenTelemetry project [recommends this approach](https://opentelemetry.io/docs/languages/js/exporters/#securely-expose-your-collector).
+* **Terminates TLS** at the reverse proxy.
+* **Accepts only OTLP requests.** Allow only the `/v1/traces` and `/v1/logs` paths, and apply rate limits and request size limits at the reverse proxy.
+* **Drops data you don't expect.** For example, use the Collector's `filter` processor to drop data whose `service.name` isn't your web application's.
+
+A gateway also gives you a place to sample or enrich browser data before it reaches New Relic.
+
+In your web application, point the OpenTelemetry exporters at your gateway. Load the instrumentation before the rest of your application so it can observe the whole page load. If your site uses a [Content Security Policy](https://opentelemetry.io/docs/languages/js/exporters/#configure-csps), add your gateway's domain to the `connect-src` directive.
+
+To get started, see the [OpenTelemetry browser monitoring example](https://github.com/newrelic/newrelic-opentelemetry-examples/tree/main/browser-monitoring/collector-gateway). It runs a web application instrumented with the [OpenTelemetry Browser SDK and instrumentations](https://github.com/open-telemetry/opentelemetry-browser), an NGINX reverse proxy, and a Collector, configured as described above.
+
+## View your data in New Relic [#view-data]
+
+New Relic stores OpenTelemetry browser data as standard OpenTelemetry data, under the `service.name` your web application reports:
+
+| Data | Examples | Stored as |
+| --- | --- | --- |
+| Spans | Page loads (`documentLoad`) and fetch or XHR requests | [`Span`](/docs/opentelemetry/best-practices/opentelemetry-best-practices-traces) |
+| Browser events | Navigation timing, web vitals, user actions, JavaScript errors, and console messages | [`Log`](/docs/opentelemetry/best-practices/opentelemetry-best-practices-logs), with the event name in the `event.name` attribute |
+
+New Relic doesn't offer a curated browser monitoring experience for OpenTelemetry data yet. The data doesn't appear in [browser monitoring](/docs/browser/browser-monitoring/getting-started/introduction-browser-monitoring/), which shows data from the New Relic browser agent. To explore it, use [NRQL queries](/docs/query-your-data/explore-query-data/get-started/introduction-querying-new-relic-data/) and [dashboards](/docs/query-your-data/explore-query-data/dashboards/introduction-dashboards/). For example:
+
+```sql
+FROM Log SELECT count(*) WHERE service.name = 'my-web-app' FACET event.name SINCE 1 hour ago
+```
+
+```sql
+FROM Span SELECT average(duration.ms) WHERE service.name = 'my-web-app' FACET name SINCE 1 hour ago
+```
+
+## Next steps [#next-steps]
+
+* Review [OTLP endpoint configuration](/docs/opentelemetry/best-practices/opentelemetry-otlp) for payload limits, compression, and retry settings that apply to your gateway's exporter.
+* See [OTLP troubleshooting](/docs/opentelemetry/best-practices/opentelemetry-otlp-troubleshooting) if data doesn't appear in New Relic.
