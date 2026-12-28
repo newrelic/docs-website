@@ -1,0 +1,175 @@
+---
+title: "Impact of account cancellation on dashboards and how to audit affected dashboards in advance"
+type: troubleshooting
+tags:
+  - "Accounts"
+  - "Dashboards"
+metaDescription: "Outlines how sub-account cancellations or revoked access grants in New Relic break dashboards and cross-account data queries."
+redirects:
+  - "/kb/Impact-of-account-cancellation-on-dashboards-and-how-to-audit-affected-dashboards-in-advance"
+freshnessValidatedDate: never
+---
+
+## Problem
+
+When a sub-account is cancelled (or has all its access grants revoked) within a New Relic organization, dashboards that reference that account can break. Symptoms include:
+
+- Dashboards owned by the cancelled account become inaccessible.
+- Widgets and charts on dashboards owned by other (active) accounts fail to load when they query data from the cancelled account.
+- NerdGraph queries against the cancelled account return errors, and dashboard rawConfiguration cannot be inspected for dashboards that live in the cancelled account.
+
+Before cancelling any account, you should audit which dashboards belong to that account and which dashboards in other accounts query data from it, so you can migrate or refactor them ahead of time.
+
+## Solution
+
+### **What happens to dashboards when you cancel an account**
+
+Every dashboard is a resource that belongs to the account in which it was created, and this association does not change. When that account is cancelled:
+
+- **Dashboards inside the cancelled account become inaccessible.** You cannot view, edit, or export them through the UI or NerdGraph once the account is cancelled.
+- **Cross-account queries fail.** If a dashboard in an active account contains a widget whose NRQL query targets the cancelled account (via `accountIds: [...]` in `rawConfiguration`), that widget returns an error because the account is no longer accessible.
+- **Access grants matter too.** Even without a cancellation, if all group access grants pointing to an account are removed, the account behaves as inaccessible for users who lost the grant. Dashboards referencing that account will break in the same way until at least one valid access grant is restored.
+
+### **Resolution steps: audit dashboards before cancelling an account**
+
+#### **Method 1: Identify dashboards that live in the target account (UI)**
+
+Use the dashboards index to list every dashboard directly owned by the account you plan to cancel:
+
+1. Go to **one.newrelic.com > All capabilities > Dashboards**.
+2. Select the + filter control above the dashboard list.
+3. Set **Filter** to `accountId`.
+4. Set **Operator** to `=`.
+5. Set **Value** to the `accountId` of the account you intend to cancel.
+6. Review the filtered list. These dashboards will become inaccessible after cancellation. Clone or export any dashboards you want to keep into a different account before proceeding.
+
+#### **Method 2: Identify dashboards that live in the target account (NerdGraph)**
+
+To pull the same list programmatically, run this query in the [NerdGraph explorer](https://api.newrelic.com/graphiql "https://api.newrelic.com/graphiql"):
+
+```
+{
+  actor {
+    entitySearch(query: "type = 'DASHBOARD' AND tags.accountId IN (TARGET_ACCOUNT_ID)") {
+      count
+      results {
+        entities {
+          ... on DashboardEntityOutline {
+            guid
+            name
+            accountId
+            owner { email userId }
+            permalink
+            createdAt
+            updatedAt
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Replace `TARGET_ACCOUNT_ID` with the account ID you plan to cancel. If more than 200 results are returned, use cursor pagination to retrieve all pages.
+
+#### **Method 3: Identify dashboards in OTHER accounts that query data from the target account**
+
+Cross-account widgets are the most easily missed. A dashboard in account A can contain widgets that query up to 5 accounts, including the account you plan to cancel. Use the following procedure to find them.
+
+**Step 1: List all dashboards across every account you own.**
+
+```
+query GetAllDashboards($searchQuery: String!, $limit: Int) {
+  actor {
+    entitySearch(query: $searchQuery, options: {limit: $limit}) {
+      count
+      results {
+        entities {
+          ... on DashboardEntityOutline {
+            guid
+            name
+            accountId
+            owner { email userId }
+            permalink
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Variables:
+
+```
+{
+  "limit": 500,
+  "searchQuery": "domain = 'VIZ' AND type = 'DASHBOARD'"
+}
+```
+
+If you have more dashboards than fit in one response, iterate with cursor pagination.
+
+**Step 2: Fetch each dashboard's widget configuration.**
+
+```
+query FetchDashboard($entityGuid: EntityGuid!) {
+  actor {
+    entity(guid: $entityGuid) {
+      accountId
+      ... on DashboardEntity {
+        name
+        pages {
+          name
+          widgets {
+            title
+            id
+            rawConfiguration
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Variables:
+
+```
+{ "entityGuid": "DASHBOARD_GUID" }
+```
+
+**Step 3: Parse `rawConfiguration` for references to the target account.**
+
+The `rawConfiguration` field is a JSON structure that contains each widget's NRQL query and its target account IDs. For every widget, inspect:
+
+- `nrqlQueries[].accountId` and `nrqlQueries[].accountIds` for the target account ID.
+- The `query` string itself for hard-coded references such as `WHERE accountId = TARGET_ACCOUNT_ID`.
+
+Any widget whose `accountIds` array contains the target account will break after cancellation. Because this is a per-entity, multi-step operation, script it in a language of your choice (for example Python, Node.js, or shell with `jq`) to iterate over all dashboard GUIDs from Step 1 and flag matches. New Relic Support can provide guidance and reference queries but does not deliver custom scripts as part of the [scope of support](/docs/licenses/license-information/general-usage-licenses/global-technical-support-offerings/#scope-support "https://docs.newrelic.com/docs/licenses/license-information/general-usage-licenses/global-technical-support-offerings/#scope-support"); your account team can assist with more hands-on scripting help if needed.
+
+#### **Remediation before cancelling**
+
+1. For dashboards *inside* the target account, [export them and import them into a surviving account](/docs/apis/nerdgraph/examples/export-import-dashboards-using-api "https://docs.newrelic.com/docs/apis/nerdgraph/examples/export-import-dashboards-using-api"), or clone them via the UI to a surviving account.
+2. For dashboards in *other* accounts that reference the target account, edit each affected widget's `accountIds` list to remove the target account, or repoint the query to a different data source.
+3. Wait for changes to propagate, verify the dashboards load correctly, and only then proceed to cancel the account.
+
+#### **Related pre-cancellation checklist**
+
+In addition to dashboards, before cancelling an account you should also:
+
+- Stop all agents from sending data to the account's license, browser, and ingest keys.
+- Delete or disable all alert policies and notification destinations owned by the account, so notifications do not continue after cancellation.
+- Remove any group access grants that map users to the account.
+
+## Cause
+
+Dashboards are entities scoped to a single owning account, and cross-account widgets rely on the querying user having access to every account referenced in `accountIds`. Cancellation removes both the ability to view resources inside the cancelled account and the ability to query its data from anywhere else. The same failure mode can be reproduced without a cancellation by removing all group access grants that map users to the account — the account becomes effectively invisible to the querying user, so any dashboard that depends on it fails similarly.
+
+## Additional resources
+
+- [**DOCS** Downgrade or cancel New Relic](/docs/accounts/accounts-billing/account-setup/downgradecancel-account/#cancel-account "https://docs.newrelic.com/docs/accounts/accounts-billing/account-setup/downgradecancel-account/#cancel-account") - Official documentation on what happens when you cancel an account, and how to do it via UI or NerdGraph.
+- [**DOCS** Create custom data visualizations with dashboards](/docs/query-your-data/explore-query-data/dashboards/introduction-dashboards "https://docs.newrelic.com/docs/query-your-data/explore-query-data/dashboards/introduction-dashboards") - Confirms that every dashboard belongs to its owning account and becomes inaccessible if that account is cancelled.
+- [**DOCS** NerdGraph tutorial: Create and manage dashboards](/docs/apis/nerdgraph/examples/nerdgraph-dashboards "https://docs.newrelic.com/docs/apis/nerdgraph/examples/nerdgraph-dashboards") - Reference for the dashboard entity model, `rawConfiguration`, and cross-account `accountIds` arrays.
+- [**DOCS** NerdGraph tutorial: Move dashboards to other accounts](/docs/apis/nerdgraph/examples/export-import-dashboards-using-api "https://docs.newrelic.com/docs/apis/nerdgraph/examples/export-import-dashboards-using-api") - How to export a dashboard from one account and import it into another before cancellation.
+- [**DOCS** Access grants tutorial](/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#access-grants "https://docs.newrelic.com/docs/accounts/accounts-billing/new-relic-one-user-management/account-user-mgmt-tutorial/#access-grants") - How to create or restore a group access grant to an account.

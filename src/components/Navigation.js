@@ -6,7 +6,7 @@ import { Flipped, Flipper } from 'react-flip-toolkit';
 const slugify = require('../../scripts/utils/slugify');
 
 const Navigation = ({ nav, className }) => {
-  const subNav = nav.url === '/docs/style-guide';
+  const subNav = ['/docs/style-guide', '/docs/kb'].includes(nav.url);
   const [flipKey, setFlipKey] = useState();
   const lastClickedId = useRef(null);
 
