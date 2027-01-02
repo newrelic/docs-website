@@ -1,0 +1,184 @@
+---
+title: FlutterおよびReact NativeエージェントでiOSバックグラウンドレポートを使用する
+type: troubleshooting
+tags:
+  - Mobile monitoring
+  - New Relic Mobile Flutter
+  - New Relic Mobile React Native
+  - Troubleshoot
+metaDescription: 'Known limitation of background reporting on iOS for the New Relic Flutter and React Native agents, and how to start the iOS agent natively so the feature works and your app does not crash on launch.'
+freshnessValidatedDate: '2026-12-23T00:00:00.000Z'
+translationType: machine
+---
+
+バックグラウンドレポート機能により、New RelicのiOSエージェントはバックグラウンドでキャプチャしたデータを送信できます。FlutterおよびReact Nativeアプリでは、リリース時のクラッシュを回避するために、この機能を使用する際にiOSエージェントをネイティブで開始する必要があります。詳細については、[既知の制限事項](#limitations)を参照してください。
+
+<Callout variant="important">
+このページは**iOSのみ**に適用されます。Androidでのバックグラウンド・レポートには、この制限はありません。その他のすべての設定については、「[Flutterモバイルアプリのモニター](/docs/mobile-monitoring/new-relic-mobile-flutter/monitor-your-flutter-application)」および「[React Nativeモバイルアプリのモニター](/docs/mobile-monitoring/new-relic-monitoring-react-native/monitor-your-react-native-application)」で説明されているように、DartまたはJavaScriptからエージェントを起動し続けることができます。
+</Callout>
+
+## iOSアプリがリリース時にクラッシュする [#problem]
+
+FlutterまたはReact Nativeのエージェント設定で`backgroundReportingEnabled`を`true`に設定すると、iOSアプリがリリース時にクラッシュし、次のエラーが発生します：
+
+```
+*** Terminating app due to uncaught exception 'NSInternalInconsistencyException',
+reason: 'All launch handlers must be registered before application finishes launching'
+terminating due to uncaught exception of type NSException
+```
+
+## iOSではネイティブでの開始が必要です [#cause]
+
+バックグラウンドレポートが有効になっている場合、iOSエージェントは初期化時に`BGTaskScheduler`リリースハンドラーを登録します。iOSでは、`application:didFinishLaunchingWithOptions:`が返される前にすべてのリリースハンドラーを登録する必要があり、登録が遅れた場合は上記の例外がスローされます。
+
+FlutterおよびReact Nativeのエージェントは、DartまたはJavaScriptからiOSエージェントを起動します。そのコードはアプリの起動が完了した後に実行されるため、登録は常に遅すぎます。これはiOSプラットフォームの制限です。
+
+## iOSでのバックグラウンド・レポートの有効化 [#solution]
+
+バックグラウンド・レポートを使用するには、`didFinishLaunchingWithOptions`が返される前にiOSエージェントをネイティブに起動し、その後通常どおりにFlutterまたはReact Nativeのエージェントを起動し続けます。
+
+<Callout variant="tip">
+バックグラウンドレポートが不要な場合は、`backgroundReportingEnabled`を`false`（デフォルト）に設定してください。その場合、エージェントはクラッシュの原因となるリリースハンドラーを登録しないため、ネイティブで開始する必要はありません。
+</Callout>
+
+<Steps>
+<Step>
+### iOSプロジェクトを構成する [#prerequisites]
+
+バックグラウンドレポートを使用するには、iOSアプリプロジェクトに以下が必要です：
+
+* アプリの`Info.plist`ファイルに、キー`Permitted background task scheduler identifiers`（`BGTaskSchedulerPermittedIdentifiers`）を追加します。これは、アプリのバンドル識別子という1つの文字列を含む配列である必要があります。
+
+* Xcodeプロジェクトの**Signing &amp; Capabilities** \[署名と機能]の**Background Modes** \[バックグラウンド モード]セクションで、**Background fetch** \[バックグラウンド フェッチ]と**Background processing** \[バックグラウンド処理]を有効にします。
+
+iOSでは、バックグラウンドレポートは最大で24時間に約1回許可されます。
+</Step>
+
+<Step>
+### iOSエージェントをネイティブに起動する [#native-start]
+
+<Tabs>
+<TabsBar>
+<TabsBarItem id="flutter-native-start">Flutter</TabsBarItem> <TabsBarItem id="react-native-native-start">React Native</TabsBarItem>
+</TabsBar>
+
+<TabsPages>
+<TabsPageItem id="flutter-native-start">
+`ios/Runner/AppDelegate.swift`で、バックグラウンドレポートの機能フラグを有効にし、`didFinishLaunchingWithOptions`の先頭で、それが返される前にエージェントを起動します。`<IOS-APP-TOKEN>`をiOSの[アプリケーショントークン](/docs/mobile-apps/viewing-your-application-token)に置き換えてください。
+
+```swift
+import Flutter
+import UIKit
+import NewRelic
+
+@main
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    // Must run before this method returns.
+    NewRelic.enableFeatures(NRMAFeatureFlags.NRFeatureFlag_BackgroundReporting)
+    NewRelic.setPlatform(NRMAApplicationPlatform.platform_Flutter)
+    NewRelic.start(withApplicationToken: "<IOS-APP-TOKEN>")
+
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+  // ...
+}
+```
+
+`AppDelegate`が`FlutterImplicitEngineDelegate`を使用しない場合は、既存の`didFinishLaunchingWithOptions`の先頭に同じ3つの`NewRelic`の呼び出しを追加してください。
+
+その後、`backgroundReportingEnabled`を`true`に設定して、引き続きDartからエージェントを開始します：
+
+```dart
+Config config = Config(
+  accessToken: appToken,
+  // iOS only: also start the agent natively (see Step 2).
+  backgroundReportingEnabled: true,
+  // ...your other settings
+);
+
+NewrelicMobile.instance.start(config, () {
+  runApp(MyApp());
+});
+```
+
+<Callout variant="important">
+`backgroundReportingEnabled: true`はDartの`Config`に保持します。それが`false`の場合、FlutterエージェントはDartから起動する際にバックグラウンド・レポートを再度オフにします。
+</Callout>
+</TabsPageItem>
+
+<TabsPageItem id="react-native-native-start">
+アプリの`AppDelegate`でバックグラウンド・レポート機能のフラグを有効にし、`didFinishLaunchingWithOptions`の先頭で、それが返される前にエージェントを起動します。`<IOS-APP-TOKEN>`をiOSの[アプリケーショントークン](/docs/mobile-apps/viewing-your-application-token)に置き換えます。
+
+Objective-C（`AppDelegate.mm`）：
+
+```objectivec
+#import <NewRelic/NewRelic.h>
+
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
+{
+  // Must run before this method returns.
+  [NewRelic enableFeatures:NRFeatureFlag_BackgroundReporting];
+  [NewRelic setPlatform:(NRMAApplicationPlatform)NRMAPlatform_ReactNative];
+  [NewRelic startWithApplicationToken:@"<IOS-APP-TOKEN>"];
+
+  // ...the rest of your existing setup
+  return [super application:application didFinishLaunchingWithOptions:launchOptions];
+}
+```
+
+Swift（`AppDelegate.swift`）：
+
+```swift
+import NewRelic
+
+override func application(
+  _ application: UIApplication,
+  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+) -> Bool {
+  // Must run before this method returns.
+  NewRelic.enableFeatures(NRMAFeatureFlags.NRFeatureFlag_BackgroundReporting)
+  NewRelic.setPlatform(NRMAApplicationPlatform.platform_ReactNative)
+  NewRelic.start(withApplicationToken: "<IOS-APP-TOKEN>")
+
+  // ...the rest of your existing setup
+}
+```
+
+その後、`backgroundReportingEnabled`を`true`に設定して、JavaScriptからエージェントを起動し続けます：
+
+```javascript
+const agentConfiguration = {
+  // iOS only: also start the agent natively (see Step 2).
+  backgroundReportingEnabled: true,
+  // ...your other settings
+};
+
+NewRelic.startAgent(appToken, agentConfiguration);
+```
+</TabsPageItem>
+</TabsPages>
+</Tabs>
+</Step>
+</Steps>
+
+## ネイティブ起動の仕組み [#how-it-works]
+
+* iOSエージェントは、アプリのリリースごとに1回のみ開始できます。ネイティブの起動が最初に実行されるため、それが有効になり、後からのDartまたはJavaScriptからの起動ではエージェントは再度起動されません。DartまたはJavaScriptでの開始により、エラー、ネットワーク、ナビゲーショントラッキングなど、FlutterまたはReact Nativeコードで実行される計装が引き続き設定されます。
+
+* カスタムのコレクター・アドレスなど、iOSエージェントが起動時にのみ読み取る設定を使用する場合は、それらをネイティブ起動でも設定する必要があります。オプションについては、「[エージェントの設定](/docs/mobile-monitoring/new-relic-mobile/mobile-sdk/configure-settings)」を参照してください。
+
+* 上記のネイティブ呼び出しは、FlutterおよびReact NativeのエージェントがiOSエージェントを起動する際に行う呼び出しと同じであるため、エージェントは引き続きアプリを<DNT>Flutter</DNT>または<DNT>React Native</DNT>アプリとしてレポートします。
+
+## バックグラウンドレポートがデータに追加するもの [#data]
+
+バックグラウンド・レポートが有効になっている場合、エージェントはアプリがバックグラウンドにある間にキャプチャされたデータをレポートし、セッション属性に[`background`属性](/attribute-dictionary/?event=MobileSession&attribute=background)を追加します。
+
+## 既知の制限 [#limitations]
+
+* **iOSではネイティブでの開始が必要です。**DartまたはJavaScriptからのみエージェントを起動すると、バックグラウンドタスクハンドラーを時間内に登録できません。
+* **iOSではバックグラウンドでの実行が制限されています。**iOSでは、バックグラウンド・レポートは24時間につき最大1回程度許可されます。
+* **Androidにはこの制限はありません。**Androidではネイティブの起動は必要ありません。
